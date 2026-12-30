@@ -1237,6 +1237,8 @@ class TxBleServerCb : public NimBLEServerCallbacks {
     void onConnect(NimBLEServer *pServer, NimBLEConnInfo &connInfo) override {
         bleConnected = true;
         markActivity();
+        // Request 30-60ms interval, 0 latency, 5000ms (500 * 10ms) supervision timeout
+        pServer->updateConnParams(connInfo.getConnHandle(), 24, 48, 0, 500);
     }
     void onDisconnect(NimBLEServer *pServer, NimBLEConnInfo &connInfo, int reason) override {
         bleConnected = false;
@@ -1971,7 +1973,7 @@ void loop() {
 
     // 5b. 3-Minute Idle Deep-Sleep Timer (Pre-Option 3)
     uint32_t sleepNow = millis();
-    if (!controllerConnected && !rampActive && (sleepNow - lastActivityTime >= IDLE_SLEEP_TIMEOUT_MS)) {
+    if (!controllerConnected && !rampActive && !bleConnected && (sleepNow - lastActivityTime >= IDLE_SLEEP_TIMEOUT_MS)) {
         enterIdleDeepSleep();
     }
 

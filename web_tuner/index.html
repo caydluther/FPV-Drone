@@ -76,6 +76,13 @@ canvas{width:100%;height:210px;background:#0b1120;border:1px solid var(--border)
 svg{width:100%;height:auto;display:block}
 .warn-box{background:#451a03;border:1px solid var(--amber);color:#fde68a;padding:8px 10px;border-radius:6px;font-size:12px;margin-bottom:10px;display:none}
 .diag-box{background:#0b1120;border:1px solid var(--border);border-radius:8px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.55;color:#cbd5e1;white-space:pre-wrap;margin:0}
+.res-item{margin-bottom:12px}
+.res-hdr{display:flex;justify-content:space-between;align-items:center;font-size:12px;margin-bottom:5px;gap:8px}
+.res-hdr span{color:var(--muted)}
+.res-hdr b{font-family:monospace;color:var(--text)}
+.res-bar{height:10px;background:#0b1120;border:1px solid var(--border);border-radius:999px;overflow:hidden}
+.res-fill{height:100%;width:0%;border-radius:999px;transition:width .25s ease,background-color .25s ease}
+.res-fill.ok{background:var(--green)}.res-fill.warn{background:var(--amber)}.res-fill.bad{background:var(--red)}.res-fill.na{background:#475569}
 .toast{position:fixed;bottom:16px;right:16px;background:#0b1120;border:1px solid var(--accent);color:var(--text);padding:10px 14px;border-radius:8px;font-weight:600;display:none;z-index:50}
 </style>
 </head>
@@ -359,6 +366,22 @@ svg{width:100%;height:auto;display:block}
         <h3>Network Status</h3>
         <div class="row" style="margin-bottom:8px;padding:6px 9px;background:#0b1120;border:1px solid var(--border);border-radius:6px"><label>Firmware Version</label><b id="fwVerRow" style="font-family:monospace;color:var(--accent)">--</b></div>
         <pre id="diagBox" class="diag-box">Not connected to DualSense-TX via BLE.</pre>
+      </div>
+
+      <div class="card">
+        <h3>System Resources</h3>
+        <div class="res-item">
+          <div class="res-hdr"><span>Free Heap (SRAM)</span><b id="resHeapVal">--</b></div>
+          <div class="res-bar"><div id="resHeapBar" class="res-fill na"></div></div>
+        </div>
+        <div class="res-item">
+          <div class="res-hdr"><span>Loop CPU (250 Hz)</span><b id="resCpuVal">--</b></div>
+          <div class="res-bar"><div id="resCpuBar" class="res-fill na"></div></div>
+        </div>
+        <div class="res-item" style="margin-bottom:0">
+          <div class="res-hdr"><span>3D Tilt Angle</span><b id="resTiltVal">--</b></div>
+          <div class="res-bar"><div id="resTiltBar" class="res-fill na"></div></div>
+        </div>
       </div>
 
       <div class="card">
@@ -716,9 +739,46 @@ function renderLiveTelemetry(){
   renderDiagBox();
 }
 
+function setResBar(valId,barId,txt,pct,cls){
+  const v=document.getElementById(valId),b=document.getElementById(barId);
+  if(v)v.textContent=txt;
+  if(b){
+    b.style.width=Math.max(0,Math.min(100,pct))+'%';
+    b.className='res-fill '+(cls||'na');
+  }
+}
+
+function renderSystemResources(){
+  if(!isBleConnected()){
+    setResBar('resHeapVal','resHeapBar','--',0,'na');
+    setResBar('resCpuVal','resCpuBar','--',0,'na');
+    setResBar('resTiltVal','resTiltBar','--',0,'na');
+    return;
+  }
+  // 1. Free Heap (320 KB internal SRAM on ESP32-S3)
+  const heapPct=Math.round((live.freeHeapKB/320)*100);
+  const heapCls=heapPct>=30?'ok':heapPct>=15?'warn':'bad';
+  setResBar('resHeapVal','resHeapBar',`${live.freeHeapKB} KB / 320 KB (${heapPct}% · Min ${live.minHeapKB} KB)`,heapPct,heapCls);
+
+  // 2. Loop CPU (% of 4000 us 250 Hz frame budget)
+  const cpuPct=Math.max(0,Math.min(100,live.cpuPct||0));
+  const cpuCls=cpuPct<50?'ok':cpuPct<80?'warn':'bad';
+  setResBar('resCpuVal','resCpuBar',`${cpuPct}% (4000 us budget)`,cpuPct,cpuCls);
+
+  // 3. 3D Tilt Angle (0..90 deg bar, 45 deg soft-landing threshold)
+  if(live.tiltDeg===255){
+    setResBar('resTiltVal','resTiltBar','Stale / N/A',0,'na');
+  }else{
+    const tiltPct=Math.round(Math.min(90,live.tiltDeg)/90*100);
+    const tiltCls=live.tiltDeg<=30?'ok':live.tiltDeg<=45?'warn':'bad';
+    setResBar('resTiltVal','resTiltBar',`${live.tiltDeg}° (45° limit)`,tiltPct,tiltCls);
+  }
+}
+
 function renderDiagBox(){
   const box=document.getElementById('diagBox');
   const fwr=document.getElementById('fwVerRow');
+  renderSystemResources();
   if(!isBleConnected()){
     if(fwr)fwr.textContent='--';
     box.textContent='Not connected to DualSense-TX via BLE.\nClick "Connect BLE" above to pair.';
@@ -727,13 +787,10 @@ function renderDiagBox(){
   const ver=setCfg.fwVersion||'dev';
   if(fwr)fwr.textContent='v'+ver;
   const mode=MODE_NAMES[setCfg.lastMode]||'None';
-  const tilt=live.tiltDeg===255?'Stale / N/A':(live.tiltDeg+'°');
   const mac=bleDev&&bleDev.id?bleDev.id:'Web BLE (hidden by browser)';
-  const elrs=live.lq>0?`LQ ${live.lq}% · ${live.rssi} dBm · SNR ${live.snr} dB`:'Unlinked';
   box.textContent=[
     `BLE Device : ${bleDev.name||'DualSense-TX'} (${mac})`,
     `BLE Flight : ${setCfg.bleInFlight?'Enabled (-6 dBm Read-Only)':'Off when Armed'}`,
-    `ELRS Link  : ${elrs}`,
     `--------------------------------------------`,
     `Net Mode   : ${mode} (Configured: ${setCfg.useStaticIp?'Static IP':'DHCP'})`,
     `IPv4 Addr  : ${setCfg.lastIp}`,
@@ -741,11 +798,7 @@ function renderDiagBox(){
     `Gateway    : ${setCfg.lastGateway}`,
     `DNS Server : ${setCfg.lastDns}`,
     `Last RSSI  : ${setCfg.lastRssi?setCfg.lastRssi+' dBm':'--'}`,
-    `Last Net / OTA Status : ${setCfg.lastNetError||'None'}`,
-    `--------------------------------------------`,
-    `Free Heap  : ${live.freeHeapKB} KB  (Min Free: ${live.minHeapKB} KB)`,
-    `Loop CPU   : ${live.cpuPct}% of 4000 us (250 Hz budget)`,
-    `3D Tilt    : ${tilt}`
+    `Last Net / OTA Status : ${setCfg.lastNetError||'None'}`
   ].join('\n');
 }
 
