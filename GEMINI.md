@@ -55,6 +55,11 @@ Custom ESP32-S3 firmware (`DualSense-TX`) converting a PS5 DualSense controller 
 * **No OS-Specific Paths:** Keep `Firmware/DualSense_ELRS_Dongle/platformio.ini` portable—do **not** hardcode Windows `build_dir` paths (use PlatformIO's default `.pio/build/`). Keep `LF` line endings (enforced via `.gitattributes`).
 * **Build Verification:** Run `pio run` from `Firmware/DualSense_ELRS_Dongle/` to verify compilation and report `Firmware/DualSense_ELRS_Dongle/.pio/build/seeed_xiao_esp32s3/firmware.bin`.
 * **Changelog Maintenance:** Append a brief entry to `CHANGELOG.md` after significant feature or architecture changes.
+* **Git Auto-Commit & Push (Mandatory):**
+  * After completing any task and verifying that builds/checks pass (including `pio run` for any firmware edits), immediately stage all modified and newly created project files, commit them directly to `main` with a concise, descriptive commit message, and push to `origin main` without waiting for manual confirmation.
+  * Never commit or push if `pio run` or verification fails, and never commit secrets, Wi-Fi passwords, or GitHub tokens.
+  * Never add `[skip ci]` to normal commits (reserve `[skip ci]` strictly for automated CI bot commits).
+  * Confirm `git status` is clean after pushing and report the pushed commit hash in the final response.
 
 ## 6. Hardware Backlog (Waiting on Parts)
 * **Option 2 (Inline XT30 + Always-Readable Divider):** Add XT30 storage disconnect and move `D0` divider `R1` from SPDT `RUN` to `COM` so dongle battery reads in both `RUN` and `OFF-CHARGE`.
