@@ -1,0 +1,52 @@
+name: Build DualSense-TX Firmware
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'src/**'
+      - 'include/**'
+      - 'lib/**'
+      - 'platformio.ini'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # If your PlatformIO project lives in a subfolder (e.g., DualSense-TX/),
+    # uncomment the two lines below:
+    # defaults:
+    #   run:
+    #     working-directory: DualSense-TX
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache PlatformIO packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: ${{ runner.os }}-pio-${{ hashFiles('**/platformio.ini') }}
+          restore-keys: |
+            ${{ runner.os }}-pio-
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      - name: Build firmware
+        run: pio run
+
+      - name: Upload OTA firmware.bin
+        uses: actions/upload-artifact@v4
+        with:
+          name: DualSense-TX-firmware
+          path: "**/.pio/build/*/firmware.bin"
+          if-no-files-found: error
+          retention-days: 30
