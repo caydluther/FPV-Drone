@@ -1494,7 +1494,6 @@ void setupLocalOtaWebRoutes() {
     });
 
     server.on("/api/net", HTTP_GET, []() {
-        markActivity();
         const char *modeStr = wifiStaConnected ? (netCfg.useStaticIp ? "STA (Static)" : "STA (DHCP)") : "Temp AP";
         String ip  = wifiStaConnected ? WiFi.localIP().toString()     : WiFi.softAPIP().toString();
         String sub = wifiStaConnected ? WiFi.subnetMask().toString()  : String("255.255.255.0");
