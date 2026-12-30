@@ -227,6 +227,7 @@ struct BleSettingsPkt {
     char     ghRepo[65];     // 65 B
     char     ghToken[129];   //129 B
     char     fwVersion[16];  // 16 B (read-only)
+    char     lastNetError[48]; // 48 B (read-only, offset 369..416)
 };
 
 struct DualSenseUSBReport {
@@ -242,6 +243,12 @@ AppConfig cfg;
 TriggerExtConfig tcfg;
 NetConfig netCfg;
 DualSenseHidState dsHidState = {};
+char lastNetError[48] = "";
+
+// Forward declarations for clean-heap boot flows
+void enterIdleDeepSleep();
+void startTuningWifi();
+void setLastNetError(const char *msg);
 
 // ---------------- RUNTIME STATE ----------------
 uint16_t rcChannels[16];
@@ -418,6 +425,18 @@ void saveNetConfig() {
     prefs.end();
 }
 
+void setLastNetError(const char *msg) {
+    char tmp[48];
+    memset(tmp, 0, sizeof(tmp));
+    if (msg) strncpy(tmp, msg, sizeof(tmp) - 1);
+    if (strncmp(lastNetError, tmp, sizeof(lastNetError)) != 0) {
+        memcpy(lastNetError, tmp, sizeof(lastNetError));
+        prefs.begin("dstx", false);
+        prefs.putString("neterr", lastNetError);
+        prefs.end();
+    }
+}
+
 void saveConfig() {
     prefs.begin("dstx", false);
     prefs.putBytes("cfg", &cfg, sizeof(cfg));
@@ -464,6 +483,12 @@ void loadConfig() {
     } else {
         loadNetDefaults();
         needSave = true;
+    }
+
+    memset(lastNetError, 0, sizeof(lastNetError));
+    String errStr = prefs.getString("neterr", "");
+    if (errStr.length() > 0) {
+        strncpy(lastNetError, errStr.c_str(), sizeof(lastNetError) - 1);
     }
     prefs.end();
 
@@ -1003,7 +1028,13 @@ static String extractJsonStringField(const String &json, const char *key) {
 void runGithubPullOta() {
     digitalWrite(LED_BUILTIN, LOW); // ON
 
-    if (strlen(cfg.homeSsid) > 0 && strlen(netCfg.ghRepo) > 0 && connectStaWifi(15000UL, false)) {
+    if (strlen(cfg.homeSsid) == 0) {
+        setLastNetError("No Wi-Fi SSID");
+    } else if (strlen(netCfg.ghRepo) == 0) {
+        setLastNetError("No GitHub repo");
+    } else if (!connectStaWifi(15000UL, false)) {
+        setLastNetError("Wi-Fi timeout");
+    } else {
         WiFiClientSecure client;
         client.setInsecure();
 
@@ -1013,7 +1044,9 @@ void runGithubPullOta() {
         HTTPClient http;
         http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
         http.setTimeout(15000);
-        if (http.begin(client, verUrl)) {
+        if (!http.begin(client, verUrl)) {
+            setLastNetError("TLS/Connect fail");
+        } else {
             if (netCfg.ghToken[0] != '\0') {
                 http.addHeader("Authorization", String("Bearer ") + netCfg.ghToken);
             }
@@ -1022,21 +1055,40 @@ void runGithubPullOta() {
             if (code == HTTP_CODE_OK) {
                 String payload = http.getString();
                 remoteSha = extractJsonStringField(payload, "sha");
+                if (remoteSha.length() == 0) setLastNetError("JSON parse fail");
+            } else if (code <= 0) {
+                setLastNetError("TLS/Connect fail");
+            } else {
+                char errBuf[24];
+                snprintf(errBuf, sizeof(errBuf), "HTTP %d", code);
+                setLastNetError(errBuf);
             }
             http.end();
 
-            if (remoteSha.length() > 0 && remoteSha != String(FW_VERSION)) {
+            if (remoteSha.length() > 0 && remoteSha == String(FW_VERSION)) {
+                setLastNetError("Up to date");
+            } else if (remoteSha.length() > 0) {
                 String binUrl = baseUrl + "firmware.bin";
                 HTTPClient binHttp;
                 binHttp.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
                 binHttp.setTimeout(25000);
-                if (binHttp.begin(client, binUrl)) {
+                if (!binHttp.begin(client, binUrl)) {
+                    setLastNetError("TLS/Connect fail");
+                } else {
                     if (netCfg.ghToken[0] != '\0') {
                         binHttp.addHeader("Authorization", String("Bearer ") + netCfg.ghToken);
                     }
                     int binCode = binHttp.GET();
                     int totalLen = binHttp.getSize();
-                    if (binCode == HTTP_CODE_OK && totalLen > 0 && Update.begin((size_t)totalLen)) {
+                    if (binCode <= 0) {
+                        setLastNetError("TLS/Connect fail");
+                    } else if (binCode != HTTP_CODE_OK) {
+                        char errBuf[24];
+                        snprintf(errBuf, sizeof(errBuf), "HTTP %d", binCode);
+                        setLastNetError(errBuf);
+                    } else if (totalLen <= 0 || !Update.begin((size_t)totalLen)) {
+                        setLastNetError("Flash write fail");
+                    } else {
                         WiFiClient *stream = binHttp.getStreamPtr();
                         uint8_t buf[1024];
                         size_t written = 0;
@@ -1065,10 +1117,11 @@ void runGithubPullOta() {
                             }
                         }
 
-                        if (written == (size_t)totalLen) {
-                            Update.end(true);
+                        if (written == (size_t)totalLen && Update.end(true)) {
+                            setLastNetError("OTA flashed OK");
                         } else {
                             Update.abort();
+                            setLastNetError("Flash write fail");
                         }
                     }
                     binHttp.end();
@@ -1086,8 +1139,12 @@ void runGithubPullOta() {
 
 void runWifiTestAndCache() {
     digitalWrite(LED_BUILTIN, LOW); // ON
-    if (strlen(cfg.homeSsid) > 0) {
-        connectStaWifi(15000UL, false); // Honors DHCP/Static IP and caches lease in NetConfig NVS
+    if (strlen(cfg.homeSsid) == 0) {
+        setLastNetError("No Wi-Fi SSID");
+    } else if (connectStaWifi(15000UL, false)) {
+        setLastNetError(netCfg.useStaticIp ? "OK (Static)" : "OK (DHCP)");
+    } else {
+        setLastNetError("Wi-Fi timeout");
     }
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
@@ -1142,6 +1199,7 @@ static void packSettingsPkt(BleSettingsPkt &pkt) {
     strncpy(pkt.ghRepo,  netCfg.ghRepo,  sizeof(pkt.ghRepo) - 1);
     strncpy(pkt.ghToken, netCfg.ghToken, sizeof(pkt.ghToken) - 1);
     strncpy(pkt.fwVersion, FW_VERSION, sizeof(pkt.fwVersion) - 1);
+    strncpy(pkt.lastNetError, lastNetError, sizeof(pkt.lastNetError) - 1);
 }
 
 class TxBleServerCb : public NimBLEServerCallbacks {
@@ -1218,10 +1276,11 @@ class TxSettingsCb : public NimBLECharacteristicCallbacks {
         if (isArmed) return; // Hard safety: reject all writes while armed
         markActivity();
         std::string val = pChar->getValue();
-        if (val.size() < sizeof(BleSettingsPkt)) return;
+        if (val.size() < offsetof(BleSettingsPkt, lastNetError)) return;
 
         BleSettingsPkt pkt;
-        memcpy(&pkt, val.data(), sizeof(pkt));
+        memset(&pkt, 0, sizeof(pkt));
+        memcpy(&pkt, val.data(), (val.size() < sizeof(pkt)) ? val.size() : sizeof(pkt));
 
         if (pkt.binds.disarm != 0 || pkt.binds.disarm2 != 0) {
             cfg.binds = pkt.binds;
@@ -1414,7 +1473,8 @@ void setupLocalOtaWebRoutes() {
         s += ",\"hSsid\":\"" + String(cfg.homeSsid) + "\",\"aSsid\":\"" + String(cfg.apSsid) + "\"";
         s += ",\"useStat\":" + String(netCfg.useStaticIp);
         s += ",\"sIp\":\"" + ipToStr(netCfg.staticIp) + "\",\"sSub\":\"" + ipToStr(netCfg.subnet) + "\"";
-        s += ",\"sGw\":\"" + ipToStr(netCfg.gateway) + "\",\"sDns\":\"" + ipToStr(netCfg.dns) + "\"}";
+        s += ",\"sGw\":\"" + ipToStr(netCfg.gateway) + "\",\"sDns\":\"" + ipToStr(netCfg.dns) + "\"";
+        s += ",\"netErr\":\"" + String(lastNetError) + "\"}";
         server.send(200, "application/json", s);
     });
 
@@ -1453,6 +1513,7 @@ void setupLocalOtaWebRoutes() {
     server.on("/update", HTTP_POST, []() {
         markActivity();
         bool ok = !Update.hasError();
+        setLastNetError(ok ? "OTA flashed OK" : "Flash write fail");
         server.send(ok ? 200 : 500, "text/plain", ok ? "OK" : Update.errorString());
         if (ok) { delay(300); ESP.restart(); }
     }, []() {
@@ -1468,29 +1529,67 @@ void setupLocalOtaWebRoutes() {
     });
 }
 
-void startLocalWifiOta() {
-    if (wifiActive) return;
+void startTuningWifi() {
     isArmed = false;
-
-    // Strict radio coexistence: fully deinit NimBLE before enabling Wi-Fi
-    stopBle();
-
     wifiActive = true;
     wifiStaConnected = false;
-    if (controllerConnected) sendAdaptiveTriggerConfig(); // Switch player LEDs
 
-    wifiStaConnected = connectStaWifi(10000UL, true);
-    if (!wifiStaConnected) {
+    if (strlen(cfg.homeSsid) > 0) {
+        wifiStaConnected = connectStaWifi(10000UL, false);
+    }
+
+    if (wifiStaConnected) {
+        setLastNetError(netCfg.useStaticIp ? "OK (Static)" : "OK (DHCP)");
+    } else {
         WiFi.mode(WIFI_AP);
         if (strlen(cfg.apPass) >= 8) WiFi.softAP(cfg.apSsid, cfg.apPass);
         else                         WiFi.softAP(cfg.apSsid);
         netCfg.lastMode = 3;
+        setLastNetError("AP Fallback");
     }
 
     MDNS.begin("dualsense-tx");
     setupLocalOtaWebRoutes();
     server.begin();
     markActivity();
+
+    // Mark OTA app valid if we booted cleanly into Local Wi-Fi OTA
+    esp_ota_mark_app_valid_cancel_rollback();
+
+    // Stay in dedicated clean-heap Local Wi-Fi OTA loop until upload or Exit/Reboot
+    while (true) {
+        uint32_t loopStartUs = micros();
+
+        uint32_t m = millis() % 1000;
+        bool on = (m < 80) || (m >= 160 && m < 240);
+        digitalWrite(LED_BUILTIN, on ? LOW : HIGH);
+
+        server.handleClient();
+
+        uint32_t nowMs = millis();
+        if (nowMs - lastDiagSampleTime >= 500UL) {
+            lastDiagSampleTime = nowMs;
+            freeHeapKB = (uint16_t)(ESP.getFreeHeap() / 1024U);
+            minHeapKB  = (uint16_t)(ESP.getMinFreeHeap() / 1024U);
+        }
+
+        if (pendingWifiExitReboot) {
+            delay(150);
+            ESP.restart();
+        }
+
+        uint32_t sleepNow = millis();
+        if (sleepNow - lastActivityTime >= IDLE_SLEEP_TIMEOUT_MS) {
+            enterIdleDeepSleep();
+        }
+
+        uint32_t loopDurUs = micros() - loopStartUs;
+        float instPct = ((float)loopDurUs / 4000.0f) * 100.0f;
+        if (instPct > 100.0f) instPct = 100.0f;
+        loopCpuEmaPct = 0.05f * instPct + 0.95f * loopCpuEmaPct;
+        loopCpuPct = (uint8_t)lroundf(loopCpuEmaPct);
+        delay(2);
+    }
 }
 
 // ============================================================================
@@ -1601,12 +1700,21 @@ void setup() {
     // Dedicated Test Wi-Fi / Refresh Network Flow (no GitHub OTA)
     prefs.begin("dstx", true);
     uint8_t wifiTestPending = prefs.getUChar("wtest", 0);
+    uint8_t localOtaPending = prefs.getUChar("lota", 0);
     prefs.end();
     if (wifiTestPending == 1) {
         prefs.begin("dstx", false);
         prefs.putUChar("wtest", 0); // Clear immediately to prevent boot loops
         prefs.end();
         runWifiTestAndCache();
+    }
+
+    // Clean-Heap Local Wi-Fi OTA Server Flow (before starting USB-Host or NimBLE)
+    if (localOtaPending == 1) {
+        prefs.begin("dstx", false);
+        prefs.putUChar("lota", 0); // Clear immediately to prevent boot loops
+        prefs.end();
+        startTuningWifi(); // Stays in Local Wi-Fi OTA loop until upload or Exit/Reboot
     }
 
     rcChannels[0] = CRSF_CHANNEL_MID;
@@ -1703,23 +1811,24 @@ void loop() {
         prefs.putUChar("wtest", 1);
         prefs.end();
         pendingRestart = true;
-        restartScheduleTime = millis() + 200UL;
+        restartScheduleTime = millis() + 150UL;
+    }
+    if (pendingWifiStart && !isArmed) {
+        pendingWifiStart = false;
+        prefs.begin("dstx", false);
+        prefs.putUChar("lota", 1);
+        prefs.end();
+        pendingRestart = true;
+        restartScheduleTime = millis() + 150UL;
     }
     if (pendingRestart && (int32_t)(nowMs - restartScheduleTime) >= 0) {
         pendingRestart = false;
         ESP.restart();
     }
-    if (pendingWifiStart && !isArmed) {
-        pendingWifiStart = false;
-        startLocalWifiOta();
-    }
     if (pendingWifiExitReboot) {
         pendingWifiExitReboot = false;
         delay(150);
         ESP.restart();
-    }
-    if (wifiActive) {
-        server.handleClient();
     }
 
     // 3. Handle Arm/Disarm BLE Radio Coexistence

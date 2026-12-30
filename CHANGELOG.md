@@ -7,6 +7,8 @@ All notable changes to **FPV-Drone & DualSense-TX** are documented in this file,
 ## [Unreleased]
 
 ### Public Release Prep & GitHub Pages Consolidation
+- **Fixed** Local Wi-Fi OTA crash by replacing in-place BLE deinit with a clean-heap `localOtaPending` (`"lota"`) NVS reboot flow into `startTuningWifi()` before USB-Host/NimBLE start.
+- **Added** persistent `lastNetError[48]` status reporting (`"neterr"` NVS key, `/api/net`, and BLE `...0003` offset `369`) displayed in both `web_tuner/index.html` and `include/web_ui.h` (`< 4 KB`).
 - **Added** BLE control opcode `0x06` (`wifiTestPending`) and `Test Wi-Fi / Refresh IP` button in `web_tuner/index.html` to test Wi-Fi and cache live IPv4/Subnet/Gateway/DNS/RSSI without triggering OTA.
 - **Changed** Wi-Fi credential labels to `Wi-Fi SSID` / `Wi-Fi Password` with an inside-right show/hide eye toggle across `web_tuner/index.html` and `Firmware/DualSense_ELRS_Dongle/include/web_ui.h`.
 - **Added** `.github/workflows/pages.yml` to deploy `web_tuner/` directly to GitHub Pages (`https://caydluther.github.io/FPV-Drone/`).

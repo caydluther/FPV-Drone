@@ -482,6 +482,7 @@ function parseSettingsPkt(dv){
   setCfg.ghRepo=readCStr(dv,159,65);
   setCfg.ghToken=readCStr(dv,224,129);
   setCfg.fwVersion=readCStr(dv,353,16);
+  setCfg.lastNetError=dv.byteLength>=417?readCStr(dv,369,48):'';
   loadSettingsToUI();
   renderBinds();
   renderDiagBox();
@@ -645,6 +646,7 @@ function renderDiagBox(){
     `Gateway    : ${setCfg.lastGateway}`,
     `DNS Server : ${setCfg.lastDns}`,
     `Last RSSI  : ${setCfg.lastRssi?setCfg.lastRssi+' dBm':'--'}`,
+    `Last Net / OTA Status : ${setCfg.lastNetError||'None'}`,
     `--------------------------------------------`,
     `Free Heap  : ${live.freeHeapKB} KB  (Min Free: ${live.minHeapKB} KB)`,
     `Loop CPU   : ${live.cpuPct}% of 4000 us (250 Hz budget)`,
