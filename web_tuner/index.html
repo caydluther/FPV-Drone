@@ -731,7 +731,6 @@ function renderDiagBox(){
   const mac=bleDev&&bleDev.id?bleDev.id:'Web BLE (hidden by browser)';
   const elrs=live.lq>0?`LQ ${live.lq}% · ${live.rssi} dBm · SNR ${live.snr} dB`:'Unlinked';
   box.textContent=[
-    `Firmware   : v${ver}`,
     `BLE Device : ${bleDev.name||'DualSense-TX'} (${mac})`,
     `BLE Flight : ${setCfg.bleInFlight?'Enabled (-6 dBm Read-Only)':'Off when Armed'}`,
     `ELRS Link  : ${elrs}`,

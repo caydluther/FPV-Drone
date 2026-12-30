@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dualsense-tx-v5';
+const CACHE_NAME = 'dualsense-tx-v6';
 const ASSETS = [
   './',
   './index.html',
