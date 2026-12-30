@@ -56,9 +56,9 @@ Quick-access hub for the **130mm Toothpick** and **DualSense-TX** (XIAO ESP32-S3
 <!-- BUILD_STATS_START -->
 | Resource | Usage | Bar |
 | :--- | :--- | :--- |
-| **Flash (OTA App Slot)** | `1,425,695 / 3,342,336 bytes` (**42.7%**) | `█████████░░░░░░░░░░░` |
-| **Static RAM (DRAM)** | `60,716 / 327,680 bytes` (**18.5%**) | `████░░░░░░░░░░░░░░░░` |
+| **Flash (OTA App Slot)** | `1,426,155 / 3,342,336 bytes` (**42.7%**) | `█████████░░░░░░░░░░░` |
+| **Static RAM (DRAM)** | `60,732 / 327,680 bytes` (**18.5%**) | `████░░░░░░░░░░░░░░░░` |
 | **Estimated Runtime CPU (Flight 250 Hz)** | ~5–10% Core 1 for 250Hz CRSF + USB-Host; Core 0 handles NimBLE/Wi-Fi | `██░░░░░░░░░░░░░░░░░░` |
 
-*Last built commit:* `36da81f` · *Updated:* 2026-12-30 21:48 UTC
+*Last built commit:* `9130546` · *Updated:* 2026-12-30 22:01 UTC
 <!-- BUILD_STATS_END -->
