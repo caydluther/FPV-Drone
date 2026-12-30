@@ -26,6 +26,7 @@ Quick-access hub for the **130mm Toothpick** and **DualSense-TX** (XIAO ESP32-S3
 
 ## 📂 Repository Map
 
+* [`CHANGELOG.md`](./CHANGELOG.md) — Phase-by-phase project changelog from initial commit forward.
 * [`GEMINI.md`](./GEMINI.md) — AI agent context, reserved pinout (`D0`/`D1`/`D2`/`D6`/`D7`), and firmware guardrails.
 * [`Firmware/DualSense_ELRS_Dongle/`](./Firmware/DualSense_ELRS_Dongle/) — PlatformIO project (`src/main.cpp`, `include/web_ui.h`, `platformio.ini`).
 * [`Firmware/petg_toothpick_4s.txt`](./Firmware/petg_toothpick_4s.txt) — Betaflight CLI reference dump (4S).
@@ -40,3 +41,11 @@ Quick-access hub for the **130mm Toothpick** and **DualSense-TX** (XIAO ESP32-S3
 2. Download the **`DualSense-TX-firmware`** artifact and unzip `firmware.bin`.
 3. Put the dongle in Tuning Mode (wait 15s at boot with no controller, or hold `CREATE + OPTIONS` for 2s while disarmed).
 4. Open [http://dualsense-tx.local](http://dualsense-tx.local) (or [http://192.168.4.1](http://192.168.4.1)) → **Settings & OTA** → upload `firmware.bin`.
+
+---
+
+## Firmware Footprint & Resource Usage
+
+<!-- BUILD_STATS_START -->
+*Build stats will be populated automatically by GitHub Actions on the next firmware build.*
+<!-- BUILD_STATS_END -->

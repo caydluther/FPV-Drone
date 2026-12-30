@@ -1,5 +1,5 @@
 // ============================================================================
-// PS5 DUALSENSE USB-HOST TO ELRS CRSF TRANSMITTER BRIDGE + WEB TUNER (ESP32-S3)
+// PS5 DUALSENSE USB-HOST TO ELRS CRSF TRANSMITTER BRIDGE + NIMBLE TUNER (ESP32-S3)
 // Board: Seeed Studio XIAO ESP32-S3
 // UART Out: TX = GPIO43 (D6) -> EP1 RX | RX = GPIO44 (D7) -> EP1 TX
 // Optional 1S Battery Sense: GPIO1 (D0 / A0) via resistor divider
@@ -8,13 +8,21 @@
 #include <Arduino.h>
 #include <math.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <Update.h>
 #include <Preferences.h>
 #include <esp_sleep.h>
+#include <esp_ota_ops.h>
+#include <NimBLEDevice.h>
 #include "usb/usb_host.h"
 #include "web_ui.h"
+
+#ifndef FW_VERSION
+#define FW_VERSION "dev"
+#endif
 
 // ---------------- PIN & SERIAL DEFINITIONS ----------------
 #define CRSF_TX_PIN  43       // XIAO D6 -> Connect to EP1 RX pad
@@ -22,9 +30,7 @@
 #define CRSF_BAUD    420000   // Standard ELRS CRSF baud rate
 #define BATT_ADC_PIN 1        // XIAO D0 (GPIO1 / A0) optional 1S divider input
 
-// Auto-start WebUI after 15s if no DualSense connects at boot (e.g. USB-C charging)
-#define AUTO_WIFI_DELAY_MS    15000UL
-// Enter deep sleep after 3 minutes with no DualSense, ramp, or WebUI activity
+// Enter deep sleep after 3 minutes with no DualSense, ramp, BLE, or WebUI activity
 #define IDLE_SLEEP_TIMEOUT_MS 180000UL
 
 // Sony DualSense Vendor & Product ID
@@ -40,6 +46,13 @@
 #define CRSF_CHANNEL_MIN 172   // 988us
 #define CRSF_CHANNEL_MID 992   // 1500us
 #define CRSF_CHANNEL_MAX 1811  // 2012us
+
+// NimBLE GATT UUIDs
+#define BLE_SVC_UUID       "d5e10000-1fb5-459e-8fcc-c5c9c331914b"
+#define BLE_CHAR_TELEM_UUID "d5e10001-1fb5-459e-8fcc-c5c9c331914b"
+#define BLE_CHAR_PROF_UUID  "d5e10002-1fb5-459e-8fcc-c5c9c331914b"
+#define BLE_CHAR_SET_UUID   "d5e10003-1fb5-459e-8fcc-c5c9c331914b"
+#define BLE_CHAR_CTRL_UUID  "d5e10004-1fb5-459e-8fcc-c5c9c331914b"
 
 // Button Bitmask Definitions (uint16_t)
 #define BTN_UP       (1U << 0)
@@ -101,8 +114,9 @@ struct AppConfig {
     uint16_t battMultPct; // e.g. 200 = 2.00x divider ratio
 };
 
-static const uint32_t CFG_MAGIC  = 0xD5E10001;
-static const uint32_t TCFG_MAGIC = 0xD5E20001;
+static const uint32_t CFG_MAGIC    = 0xD5E10001;
+static const uint32_t TCFG_MAGIC   = 0xD5E20001;
+static const uint32_t NETCFG_MAGIC = 0xD5E30001;
 
 enum R2TriggerMode : uint8_t {
     R2_MODE_OFF       = 0, // DualSense HID 0x05
@@ -116,12 +130,32 @@ struct ProfileTriggerExt {
     uint8_t wpnEnd;       // 1..9 (default 3, always > wpnStart)
     uint8_t wpnStrength;  // 1..7 (default 7)
     uint16_t rpmIdle;     // default 3000
-    uint16_t rpmMax;      // default 30000 (editable up to 60000+ for 4S)
+    uint16_t rpmMax;      // default 30000 (editable up to 80000 for 4S+)
 };
 
 struct TriggerExtConfig {
     uint32_t magic;
     ProfileTriggerExt profiles[3];
+};
+
+// Separate Network, BLE-In-Flight & Pull-OTA NVS Config (key "netcfg")
+struct NetConfig {
+    uint32_t magic;
+    uint8_t  useStaticIp;   // 0=DHCP, 1=Static
+    uint32_t staticIp;
+    uint32_t subnet;
+    uint32_t gateway;
+    uint32_t dns;
+    uint32_t lastIp;
+    uint32_t lastSubnet;
+    uint32_t lastGateway;
+    uint32_t lastDns;
+    int8_t   lastRssi;
+    uint8_t  lastMode;      // 0=None, 1=STA DHCP, 2=STA Static, 3=AP
+    uint8_t  bleInFlight;   // 0=stop BLE on arm, 1=keep BLE RO @ -6dBm
+    uint8_t  otaPending;    // 1=reboot into GitHub Pull-OTA flow
+    char     ghRepo[65];    // default "caydluther/FPV-Drone"
+    char     ghToken[129];  // optional Fine-Grained PAT (blank for public repos)
 };
 
 // Unified DualSense HID Output Report (0x02) State
@@ -136,31 +170,112 @@ struct DualSenseHidState {
     uint8_t ledB;
 };
 
+// Packed BLE GATT Payloads
+#pragma pack(push, 1)
+struct BleTelemetryPkt {
+    uint16_t chUs[8];        // 16 B
+    uint8_t  r2Raw;          //  1 B
+    uint16_t btnMask;        //  2 B
+    uint8_t  flags;          //  1 B: b0=conn, b1=armed, b2=battEn, b3=dsBattValid, b4..5=dsBattState, b6=bleInFlight
+    uint16_t txBattMv;       //  2 B
+    uint8_t  dsBattPct;      //  1 B
+    uint16_t dronePackDeciV; //  2 B
+    uint8_t  droneCells;     //  1 B
+    uint8_t  tiltDeg;        //  1 B (0..180, 0xFF=stale)
+    uint8_t  activeProfile;  //  1 B
+    uint16_t freeHeapKB;     //  2 B
+    uint16_t minHeapKB;      //  2 B
+    uint8_t  loopCpuPct;     //  1 B
+};
+
+struct BleProfilePkt {
+    uint8_t  profileIdx;     //  1 B (0..2)
+    uint8_t  r2Db;           //  1 B (0..40)
+    uint8_t  tExpoPct;       //  1 B (0..90)
+    uint8_t  tCapPct;        //  1 B (50..100)
+    uint8_t  sDb;            //  1 B (0..20)
+    uint8_t  sExpoPct;       //  1 B (0..80)
+    uint8_t  l2Mode;         //  1 B (0..3)
+    uint8_t  zones[10];      // 10 B (0..8)
+    uint8_t  r2Mode;         //  1 B (0..2)
+    uint8_t  wpnStart;       //  1 B (0..8)
+    uint8_t  wpnEnd;         //  1 B (1..9)
+    uint8_t  wpnStrength;    //  1 B (1..7)
+    uint16_t rpmIdle;        //  2 B (0..20000)
+    uint16_t rpmMax;         //  2 B (1000..80000)
+    uint8_t  saveFlag;       //  1 B (1=save to NVS)
+};
+
+struct BleSettingsPkt {
+    BindCfg  binds;          // 22 B
+    uint8_t  battEnabled;    //  1 B
+    uint16_t battMultPct;    //  2 B
+    uint8_t  bleInFlight;    //  1 B
+    char     homeSsid[33];   // 33 B
+    char     homePass[65];   // 65 B
+    uint8_t  useStaticIp;    //  1 B
+    uint32_t staticIp;       //  4 B
+    uint32_t subnet;         //  4 B
+    uint32_t gateway;        //  4 B
+    uint32_t dns;            //  4 B
+    uint32_t lastIp;         //  4 B (read-only)
+    uint32_t lastSubnet;     //  4 B (read-only)
+    uint32_t lastGateway;    //  4 B (read-only)
+    uint32_t lastDns;        //  4 B (read-only)
+    int8_t   lastRssi;       //  1 B (read-only)
+    uint8_t  lastMode;       //  1 B (read-only)
+    char     ghRepo[65];     // 65 B
+    char     ghToken[129];   //129 B
+    char     fwVersion[16];  // 16 B (read-only)
+};
+
+struct DualSenseUSBReport {
+    uint8_t reportId;
+    uint8_t lx, ly, rx, ry;
+    uint8_t l2, r2;
+    uint8_t seqCounter;
+    uint8_t buttons[4];
+};
+#pragma pack(pop)
+
 AppConfig cfg;
 TriggerExtConfig tcfg;
+NetConfig netCfg;
 DualSenseHidState dsHidState = {};
 
 // ---------------- RUNTIME STATE ----------------
 uint16_t rcChannels[16];
-bool isArmed = false;
+volatile bool isArmed = false;
+bool prevArmedState = false;
 uint8_t flightMode = 0; // 0 = Angle, 1 = Horizon, 2 = Acro
 uint32_t bootTime = 0;
-uint32_t lastActivityTime = 0;
+volatile uint32_t lastActivityTime = 0;
 uint32_t lastCrsfTime = 0;
 uint32_t lastInputPacketTime = 0;
 bool controllerConnected = false;
 bool everConnected = false;
 bool triggerConfigured = false;
 bool wifiActive = false;
-bool autoWifiMode = false;
-bool autoWifiAttempted = false;
-bool pendingWifiStart = false;
-bool pendingWifiStop = false;
+bool wifiStaConnected = false;
+
+// Deferred cross-core / mode-transition flags
+volatile bool pendingWifiStart = false;
+volatile bool pendingWifiExitReboot = false;
+volatile bool pendingTriggerApply = false;
+volatile bool pendingNvsSave = false;
+volatile bool pendingFactoryReset = false;
+volatile bool pendingRestart = false;
+uint32_t restartScheduleTime = 0;
 
 // Dongle Battery EMA State
 float battEmaVolts = 0.0f;
 bool battEmaSeeded = false;
 uint32_t lastBattSampleTime = 0;
+
+// DualSense Controller Battery State (USB Input Report 0x01, byte 53)
+uint8_t dsBattPct = 0;
+uint8_t dsBattState = 0; // 0=discharging, 1=charging, 2=full
+bool dsBattValid = false;
 
 // CRSF RX Telemetry State (D7)
 static uint8_t crsfRxBuf[64];
@@ -181,6 +296,24 @@ uint32_t lastLowBattPulseTime = 0;
 bool rampActive = false;
 uint32_t rampStartTime = 0;
 uint16_t rampStartThrottle = CRSF_CHANNEL_MIN;
+
+// Runtime Diagnostics (Loop CPU % of 4000 us 250Hz budget & Heap)
+float loopCpuEmaPct = 0.0f;
+uint8_t loopCpuPct = 0;
+uint16_t freeHeapKB = 0;
+uint16_t minHeapKB = 0;
+uint32_t lastDiagSampleTime = 0;
+
+// NimBLE Runtime State
+bool bleActive = false;
+volatile bool bleConnected = false;
+volatile bool bleSubscribed = false;
+uint32_t lastBleNotifyTime = 0;
+NimBLEServer *pBleServer = nullptr;
+NimBLECharacteristic *pCharTelem = nullptr;
+NimBLECharacteristic *pCharProf  = nullptr;
+NimBLECharacteristic *pCharSet   = nullptr;
+NimBLECharacteristic *pCharCtrl  = nullptr;
 
 static inline void markActivity() {
     lastActivityTime = millis();
@@ -208,18 +341,17 @@ usb_host_client_handle_t client_hdl = NULL;
 usb_device_handle_t dev_hdl = NULL;
 usb_transfer_t *in_xfer = NULL;
 usb_transfer_t *out_xfer = NULL;
+volatile bool outXferBusy = false;
+bool outXferPending = false;
 uint8_t ep_in_addr = 0x84;
 uint8_t ep_out_addr = 0x03;
 
-#pragma pack(push, 1)
-struct DualSenseUSBReport {
-    uint8_t reportId;
-    uint8_t lx, ly, rx, ry;
-    uint8_t l2, r2;
-    uint8_t seqCounter;
-    uint8_t buttons[4];
-};
-#pragma pack(pop)
+// Forward declarations
+void sendAdaptiveTriggerConfig();
+void saveConfig();
+void saveNetConfig();
+void stopBle();
+void startBle();
 
 // ============================================================================
 // CONFIG DEFAULTS & NVS PERSISTENCE
@@ -267,16 +399,36 @@ void loadTriggerExtDefaults() {
     }
 }
 
+void loadNetDefaults() {
+    memset(&netCfg, 0, sizeof(netCfg));
+    netCfg.magic       = NETCFG_MAGIC;
+    netCfg.useStaticIp = 0;
+    netCfg.subnet      = (uint32_t)IPAddress(255, 255, 255, 0);
+    netCfg.dns         = (uint32_t)IPAddress(1, 1, 1, 1);
+    netCfg.bleInFlight = 0;
+    netCfg.otaPending  = 0;
+    strncpy(netCfg.ghRepo, "caydluther/FPV-Drone", sizeof(netCfg.ghRepo) - 1);
+    netCfg.ghToken[0]  = '\0';
+}
+
+void saveNetConfig() {
+    prefs.begin("dstx", false);
+    prefs.putBytes("netcfg", &netCfg, sizeof(netCfg));
+    prefs.end();
+}
+
 void saveConfig() {
     prefs.begin("dstx", false);
     prefs.putBytes("cfg", &cfg, sizeof(cfg));
     prefs.putBytes("tcfg", &tcfg, sizeof(tcfg));
+    prefs.putBytes("netcfg", &netCfg, sizeof(netCfg));
     prefs.end();
 }
 
 void loadConfig() {
     bool needSave = false;
     prefs.begin("dstx", true);
+
     size_t len = prefs.getBytesLength("cfg");
     if (len == sizeof(cfg)) {
         prefs.getBytes("cfg", &cfg, sizeof(cfg));
@@ -298,6 +450,18 @@ void loadConfig() {
         }
     } else {
         loadTriggerExtDefaults();
+        needSave = true;
+    }
+
+    size_t nlen = prefs.getBytesLength("netcfg");
+    if (nlen == sizeof(netCfg)) {
+        prefs.getBytes("netcfg", &netCfg, sizeof(netCfg));
+        if (netCfg.magic != NETCFG_MAGIC) {
+            loadNetDefaults();
+            needSave = true;
+        }
+    } else {
+        loadNetDefaults();
         needSave = true;
     }
     prefs.end();
@@ -410,6 +574,10 @@ uint16_t mapTriggerThrottle(uint8_t r2_raw) {
 // ============================================================================
 void sendDualSenseHidReport() {
     if (!controllerConnected || !dev_hdl || !out_xfer) return;
+    if (outXferBusy) {
+        outXferPending = true;
+        return;
+    }
 
     uint8_t *buf = out_xfer->data_buffer;
     memset(buf, 0, 48);
@@ -432,7 +600,10 @@ void sendDualSenseHidReport() {
     out_xfer->num_bytes = 48;
     out_xfer->device_handle = dev_hdl;
     out_xfer->bEndpointAddress = ep_out_addr;
-    usb_host_transfer_submit(out_xfer);
+    outXferBusy = true;
+    if (usb_host_transfer_submit(out_xfer) != ESP_OK) {
+        outXferBusy = false;
+    }
 }
 
 void sendAdaptiveTriggerConfig() {
@@ -488,7 +659,7 @@ void sendAdaptiveTriggerConfig() {
         dsHidState.l2Effect[2] = (p.l2Mode == 1) ? 0x40 : (p.l2Mode == 2) ? 0x80 : 0xB0;
     }
 
-    // Player LED Bar: Outer LEDs in Wi-Fi Tuning Mode, Center LED in Flight Mode
+    // Player LED Bar: Outer LEDs in Wi-Fi OTA Mode, Center LED in Normal/Flight Mode
     dsHidState.playerLeds = wifiActive ? 0x11 : 0x04;
 
     sendDualSenseHidReport();
@@ -658,18 +829,26 @@ void processDualSenseReport(const uint8_t *data, size_t len) {
     curRxRaw = rep->rx;
     curBtnMask = decodeButtonMask(rep);
 
+    if (len >= 54) {
+        uint8_t level = data[53] & 0x0F;
+        dsBattState = (data[53] >> 4) & 0x0F;
+        dsBattPct = (uint8_t)min((int)level * 10 + 5, 100);
+        if (dsBattState == 2) dsBattPct = 100;
+        dsBattValid = true;
+    }
+
     // 1. Primary Flight Axes
     rcChannels[0] = mapAxis(rep->rx, false);      // CH1: Roll
     rcChannels[1] = mapAxis(rep->ry, true);       // CH2: Pitch
     rcChannels[2] = mapTriggerThrottle(rep->r2);  // CH3: Throttle
     rcChannels[3] = mapAxis(rep->lx, false);      // CH4: Yaw
 
-    // 2. Disarmed-only Wi-Fi Tuning Mode Toggle (Hold combo for 2s)
+    // 2. Disarmed-only Local Wi-Fi OTA Fallback Toggle (Hold combo for 2s)
     if (!isArmed && comboDown(curBtnMask, cfg.binds.wifi)) {
         if (wifiHoldStart == 0) wifiHoldStart = millis();
         else if (!wifiHoldTriggered && (millis() - wifiHoldStart >= 2000)) {
             wifiHoldTriggered = true;
-            if (wifiActive) pendingWifiStop = true;
+            if (wifiActive) pendingWifiExitReboot = true;
             else            pendingWifiStart = true;
         }
     } else {
@@ -677,7 +856,7 @@ void processDualSenseReport(const uint8_t *data, size_t len) {
         wifiHoldTriggered = false;
     }
 
-    // 3. Arming / Disarming Logic (Blocked while Wi-Fi Tuning Mode is active)
+    // 3. Arming / Disarming Logic (Blocked while Local Wi-Fi OTA Mode is active)
     if (wifiActive) {
         isArmed = false;
         activeTrick = 0;
@@ -739,148 +918,522 @@ void processDualSenseReport(const uint8_t *data, size_t len) {
 }
 
 // ============================================================================
-// WEB SERVER API & OTA HANDLERS
+// NETWORK HELPERS (DHCP / STATIC IP + LEASE CACHING)
 // ============================================================================
-void setupWebRoutes() {
+static String ipToStr(uint32_t raw) {
+    if (raw == 0) return String("0.0.0.0");
+    return IPAddress(raw).toString();
+}
+
+static uint32_t strToIp(const String &s, uint32_t fallback) {
+    IPAddress ip;
+    if (s.length() > 0 && ip.fromString(s)) return (uint32_t)ip;
+    return fallback;
+}
+
+void cacheStaLease() {
+    uint32_t ip   = (uint32_t)WiFi.localIP();
+    uint32_t sub  = (uint32_t)WiFi.subnetMask();
+    uint32_t gw   = (uint32_t)WiFi.gatewayIP();
+    uint32_t dns  = (uint32_t)WiFi.dnsIP();
+    int8_t   rssi = (int8_t)constrain(WiFi.RSSI(), -127, 0);
+    uint8_t  mode = netCfg.useStaticIp ? 2 : 1;
+
+    if (netCfg.lastIp != ip || netCfg.lastSubnet != sub || netCfg.lastGateway != gw ||
+        netCfg.lastDns != dns || netCfg.lastRssi != rssi || netCfg.lastMode != mode) {
+        netCfg.lastIp      = ip;
+        netCfg.lastSubnet  = sub;
+        netCfg.lastGateway = gw;
+        netCfg.lastDns     = dns;
+        netCfg.lastRssi    = rssi;
+        netCfg.lastMode    = mode;
+        saveNetConfig();
+    }
+}
+
+bool connectStaWifi(uint32_t timeoutMs, bool pumpUsbHost) {
+    if (strlen(cfg.homeSsid) == 0) return false;
+
+    WiFi.mode(WIFI_STA);
+    if (netCfg.useStaticIp && netCfg.staticIp != 0) {
+        IPAddress ip(netCfg.staticIp);
+        IPAddress gw(netCfg.gateway);
+        IPAddress sub(netCfg.subnet ? netCfg.subnet : (uint32_t)IPAddress(255, 255, 255, 0));
+        IPAddress dns(netCfg.dns ? netCfg.dns : (uint32_t)IPAddress(1, 1, 1, 1));
+        WiFi.config(ip, gw, sub, dns);
+    }
+
+    WiFi.begin(cfg.homeSsid, cfg.homePass);
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - t0 < timeoutMs)) {
+        if (pumpUsbHost && client_hdl) {
+            uint32_t event_flags;
+            usb_host_lib_handle_events(0, &event_flags);
+            usb_host_client_handle_events(client_hdl, 0);
+        } else {
+            digitalWrite(LED_BUILTIN, ((millis() / 250) % 2) ? HIGH : LOW);
+        }
+        delay(50);
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+        cacheStaLease();
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// 1-TAP GITHUB RELEASES PULL-OTA (CLEAN-HEAP BOOT FLOW)
+// ============================================================================
+static String extractJsonStringField(const String &json, const char *key) {
+    String pat = String("\"") + key + "\"";
+    int kIdx = json.indexOf(pat);
+    if (kIdx < 0) return "";
+    int colon = json.indexOf(':', kIdx + pat.length());
+    if (colon < 0) return "";
+    int q1 = json.indexOf('"', colon + 1);
+    if (q1 < 0) return "";
+    int q2 = json.indexOf('"', q1 + 1);
+    if (q2 < 0) return "";
+    return json.substring(q1 + 1, q2);
+}
+
+void runGithubPullOta() {
+    digitalWrite(LED_BUILTIN, LOW); // ON
+
+    if (strlen(cfg.homeSsid) > 0 && strlen(netCfg.ghRepo) > 0 && connectStaWifi(15000UL, false)) {
+        WiFiClientSecure client;
+        client.setInsecure();
+
+        String baseUrl = String("https://github.com/") + netCfg.ghRepo + "/releases/download/latest/";
+        String verUrl  = baseUrl + "version.json";
+
+        HTTPClient http;
+        http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+        http.setTimeout(15000);
+        if (http.begin(client, verUrl)) {
+            if (netCfg.ghToken[0] != '\0') {
+                http.addHeader("Authorization", String("Bearer ") + netCfg.ghToken);
+            }
+            int code = http.GET();
+            String remoteSha;
+            if (code == HTTP_CODE_OK) {
+                String payload = http.getString();
+                remoteSha = extractJsonStringField(payload, "sha");
+            }
+            http.end();
+
+            if (remoteSha.length() > 0 && remoteSha != String(FW_VERSION)) {
+                String binUrl = baseUrl + "firmware.bin";
+                HTTPClient binHttp;
+                binHttp.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+                binHttp.setTimeout(25000);
+                if (binHttp.begin(client, binUrl)) {
+                    if (netCfg.ghToken[0] != '\0') {
+                        binHttp.addHeader("Authorization", String("Bearer ") + netCfg.ghToken);
+                    }
+                    int binCode = binHttp.GET();
+                    int totalLen = binHttp.getSize();
+                    if (binCode == HTTP_CODE_OK && totalLen > 0 && Update.begin((size_t)totalLen)) {
+                        WiFiClient *stream = binHttp.getStreamPtr();
+                        uint8_t buf[1024];
+                        size_t written = 0;
+                        uint32_t lastBlink = millis();
+                        bool ledState = false;
+                        uint32_t lastDataMs = millis();
+
+                        while (written < (size_t)totalLen) {
+                            size_t avail = stream->available();
+                            if (avail > 0) {
+                                size_t toRead = (avail > sizeof(buf)) ? sizeof(buf) : avail;
+                                int n = stream->readBytes(buf, toRead);
+                                if (n > 0) {
+                                    if (Update.write(buf, (size_t)n) != (size_t)n) break;
+                                    written += (size_t)n;
+                                    lastDataMs = millis();
+                                }
+                            } else {
+                                if (!binHttp.connected() || (millis() - lastDataMs > 10000UL)) break;
+                                delay(2);
+                            }
+                            if (millis() - lastBlink >= 60UL) {
+                                lastBlink = millis();
+                                ledState = !ledState;
+                                digitalWrite(LED_BUILTIN, ledState ? LOW : HIGH);
+                            }
+                        }
+
+                        if (written == (size_t)totalLen) {
+                            Update.end(true);
+                        } else {
+                            Update.abort();
+                        }
+                    }
+                    binHttp.end();
+                }
+            }
+        }
+    }
+
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    digitalWrite(LED_BUILTIN, HIGH);
+    delay(150);
+    ESP.restart();
+}
+
+// ============================================================================
+// NIMBLE GATT PERIPHERAL (PRIMARY TUNER & TELEMETRY)
+// ============================================================================
+static void packProfilePkt(BleProfilePkt &pkt) {
+    uint8_t idx = (cfg.activeProfile < 3) ? cfg.activeProfile : 0;
+    const ProfileCfg &p = cfg.profiles[idx];
+    const ProfileTriggerExt &pe = tcfg.profiles[idx];
+    pkt.profileIdx  = idx;
+    pkt.r2Db        = p.r2Db;
+    pkt.tExpoPct    = p.tExpoPct;
+    pkt.tCapPct     = p.tCapPct;
+    pkt.sDb         = p.sDb;
+    pkt.sExpoPct    = p.sExpoPct;
+    pkt.l2Mode      = p.l2Mode;
+    memcpy(pkt.zones, p.zones, 10);
+    pkt.r2Mode      = pe.r2Mode;
+    pkt.wpnStart    = pe.wpnStart;
+    pkt.wpnEnd      = pe.wpnEnd;
+    pkt.wpnStrength = pe.wpnStrength;
+    pkt.rpmIdle     = pe.rpmIdle;
+    pkt.rpmMax      = pe.rpmMax;
+    pkt.saveFlag    = 0;
+}
+
+static void packSettingsPkt(BleSettingsPkt &pkt) {
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.binds       = cfg.binds;
+    pkt.battEnabled = cfg.battEnabled;
+    pkt.battMultPct = cfg.battMultPct;
+    pkt.bleInFlight = netCfg.bleInFlight;
+    strncpy(pkt.homeSsid, cfg.homeSsid, sizeof(pkt.homeSsid) - 1);
+    strncpy(pkt.homePass, cfg.homePass, sizeof(pkt.homePass) - 1);
+    pkt.useStaticIp = netCfg.useStaticIp;
+    pkt.staticIp    = netCfg.staticIp;
+    pkt.subnet      = netCfg.subnet;
+    pkt.gateway     = netCfg.gateway;
+    pkt.dns         = netCfg.dns;
+    pkt.lastIp      = netCfg.lastIp;
+    pkt.lastSubnet  = netCfg.lastSubnet;
+    pkt.lastGateway = netCfg.lastGateway;
+    pkt.lastDns     = netCfg.lastDns;
+    pkt.lastRssi    = netCfg.lastRssi;
+    pkt.lastMode    = netCfg.lastMode;
+    strncpy(pkt.ghRepo,  netCfg.ghRepo,  sizeof(pkt.ghRepo) - 1);
+    strncpy(pkt.ghToken, netCfg.ghToken, sizeof(pkt.ghToken) - 1);
+    strncpy(pkt.fwVersion, FW_VERSION, sizeof(pkt.fwVersion) - 1);
+}
+
+class TxBleServerCb : public NimBLEServerCallbacks {
+    void onConnect(NimBLEServer *pServer, NimBLEConnInfo &connInfo) override {
+        bleConnected = true;
+        markActivity();
+    }
+    void onDisconnect(NimBLEServer *pServer, NimBLEConnInfo &connInfo, int reason) override {
+        bleConnected = false;
+        bleSubscribed = false;
+        markActivity();
+        if (bleActive && !wifiActive) {
+            NimBLEDevice::startAdvertising();
+        }
+    }
+};
+
+class TxTelemCb : public NimBLECharacteristicCallbacks {
+    void onSubscribe(NimBLECharacteristic *pChar, NimBLEConnInfo &connInfo, uint16_t subValue) override {
+        bleSubscribed = (subValue != 0);
+        markActivity();
+    }
+};
+
+class TxProfileCb : public NimBLECharacteristicCallbacks {
+    void onRead(NimBLECharacteristic *pChar, NimBLEConnInfo &connInfo) override {
+        BleProfilePkt pkt;
+        packProfilePkt(pkt);
+        pChar->setValue((const uint8_t *)&pkt, sizeof(pkt));
+    }
+    void onWrite(NimBLECharacteristic *pChar, NimBLEConnInfo &connInfo) override {
+        if (isArmed) return; // Hard safety: reject all writes while armed
+        markActivity();
+        std::string val = pChar->getValue();
+        if (val.size() < sizeof(BleProfilePkt)) return;
+
+        BleProfilePkt pkt;
+        memcpy(&pkt, val.data(), sizeof(pkt));
+
+        uint8_t idx = (pkt.profileIdx <= 2) ? pkt.profileIdx : 2;
+        cfg.activeProfile = idx;
+        ProfileCfg &p = cfg.profiles[idx];
+        ProfileTriggerExt &pe = tcfg.profiles[idx];
+
+        p.r2Db     = (pkt.r2Db <= 40) ? pkt.r2Db : 40;
+        p.tExpoPct = (pkt.tExpoPct <= 90) ? pkt.tExpoPct : 90;
+        p.tCapPct  = constrain(pkt.tCapPct, (uint8_t)50, (uint8_t)100);
+        p.sDb      = (pkt.sDb <= 20) ? pkt.sDb : 20;
+        p.sExpoPct = (pkt.sExpoPct <= 80) ? pkt.sExpoPct : 80;
+        p.l2Mode   = (pkt.l2Mode <= 3) ? pkt.l2Mode : 3;
+        for (int i = 0; i < 10; i++) p.zones[i] = (pkt.zones[i] <= 8) ? pkt.zones[i] : 8;
+
+        pe.r2Mode      = (pkt.r2Mode <= 2) ? pkt.r2Mode : 2;
+        pe.wpnStart    = (pkt.wpnStart <= 8) ? pkt.wpnStart : 8;
+        pe.wpnEnd      = constrain(pkt.wpnEnd, (uint8_t)(pe.wpnStart + 1), (uint8_t)9);
+        if (pe.wpnEnd <= pe.wpnStart) pe.wpnEnd = constrain((uint8_t)(pe.wpnStart + 1), (uint8_t)1, (uint8_t)9);
+        pe.wpnStrength = constrain(pkt.wpnStrength, (uint8_t)1, (uint8_t)7);
+        pe.rpmIdle     = (pkt.rpmIdle <= 20000) ? pkt.rpmIdle : 20000;
+        uint16_t minMax = (uint16_t)(pe.rpmIdle + 1000);
+        pe.rpmMax      = (pkt.rpmMax < minMax) ? minMax : pkt.rpmMax;
+
+        pendingTriggerApply = true;
+        if (pkt.saveFlag == 1) pendingNvsSave = true;
+    }
+};
+
+class TxSettingsCb : public NimBLECharacteristicCallbacks {
+    void onRead(NimBLECharacteristic *pChar, NimBLEConnInfo &connInfo) override {
+        BleSettingsPkt pkt;
+        packSettingsPkt(pkt);
+        pChar->setValue((const uint8_t *)&pkt, sizeof(pkt));
+    }
+    void onWrite(NimBLECharacteristic *pChar, NimBLEConnInfo &connInfo) override {
+        if (isArmed) return; // Hard safety: reject all writes while armed
+        markActivity();
+        std::string val = pChar->getValue();
+        if (val.size() < sizeof(BleSettingsPkt)) return;
+
+        BleSettingsPkt pkt;
+        memcpy(&pkt, val.data(), sizeof(pkt));
+
+        if (pkt.binds.disarm != 0 || pkt.binds.disarm2 != 0) {
+            cfg.binds = pkt.binds;
+        }
+        uint8_t newBattEn = pkt.battEnabled ? 1 : 0;
+        uint16_t newBattMult = constrain(pkt.battMultPct, (uint16_t)100, (uint16_t)500);
+        if (newBattEn != cfg.battEnabled || newBattMult != cfg.battMultPct) {
+            cfg.battEnabled = newBattEn;
+            cfg.battMultPct = newBattMult;
+            battEmaSeeded = false;
+        }
+
+        netCfg.bleInFlight = pkt.bleInFlight ? 1 : 0;
+        strncpy(cfg.homeSsid, pkt.homeSsid, sizeof(cfg.homeSsid) - 1);
+        cfg.homeSsid[sizeof(cfg.homeSsid) - 1] = '\0';
+        strncpy(cfg.homePass, pkt.homePass, sizeof(cfg.homePass) - 1);
+        cfg.homePass[sizeof(cfg.homePass) - 1] = '\0';
+
+        netCfg.useStaticIp = pkt.useStaticIp ? 1 : 0;
+        netCfg.staticIp    = pkt.staticIp;
+        netCfg.subnet      = pkt.subnet;
+        netCfg.gateway     = pkt.gateway;
+        netCfg.dns         = pkt.dns;
+
+        strncpy(netCfg.ghRepo, pkt.ghRepo, sizeof(netCfg.ghRepo) - 1);
+        netCfg.ghRepo[sizeof(netCfg.ghRepo) - 1] = '\0';
+        strncpy(netCfg.ghToken, pkt.ghToken, sizeof(netCfg.ghToken) - 1);
+        netCfg.ghToken[sizeof(netCfg.ghToken) - 1] = '\0';
+
+        pendingNvsSave = true;
+    }
+};
+
+class TxControlCb : public NimBLECharacteristicCallbacks {
+    void onWrite(NimBLECharacteristic *pChar, NimBLEConnInfo &connInfo) override {
+        if (isArmed) return; // Hard safety: reject all writes while armed
+        markActivity();
+        std::string val = pChar->getValue();
+        if (val.empty()) return;
+
+        uint8_t op = (uint8_t)val[0];
+        if (op == 0x01) {
+            // Save NVS
+            pendingNvsSave = true;
+        } else if (op == 0x02 && val.size() >= 2) {
+            // Switch active profile (0..2)
+            uint8_t idx = (uint8_t)val[1];
+            cfg.activeProfile = (idx <= 2) ? idx : 2;
+            pendingTriggerApply = true;
+            pendingNvsSave = true;
+        } else if (op == 0x03) {
+            // Enter Local Wi-Fi OTA Mode
+            pendingWifiStart = true;
+        } else if (op == 0x04) {
+            // Factory Reset
+            pendingFactoryReset = true;
+        } else if (op == 0x05) {
+            // Trigger GitHub Releases Pull-OTA
+            netCfg.otaPending = 1;
+            pendingNvsSave = true;
+            pendingRestart = true;
+            restartScheduleTime = millis() + 200UL;
+        }
+    }
+};
+
+static TxBleServerCb bleServerCb;
+static TxTelemCb     bleTelemCb;
+static TxProfileCb   bleProfileCb;
+static TxSettingsCb  bleSettingsCb;
+static TxControlCb   bleControlCb;
+
+void startBle() {
+    if (bleActive || wifiActive) return;
+
+    NimBLEDevice::init("DualSense-TX");
+    NimBLEDevice::setMTU(517);
+    NimBLEDevice::setPower(isArmed ? -6 : 3);
+
+    pBleServer = NimBLEDevice::createServer();
+    pBleServer->setCallbacks(&bleServerCb);
+
+    NimBLEService *pSvc = pBleServer->createService(BLE_SVC_UUID);
+
+    pCharTelem = pSvc->createCharacteristic(BLE_CHAR_TELEM_UUID, NIMBLE_PROPERTY::NOTIFY);
+    pCharTelem->setCallbacks(&bleTelemCb);
+
+    pCharProf = pSvc->createCharacteristic(BLE_CHAR_PROF_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE);
+    pCharProf->setCallbacks(&bleProfileCb);
+
+    pCharSet = pSvc->createCharacteristic(BLE_CHAR_SET_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE);
+    pCharSet->setCallbacks(&bleSettingsCb);
+
+    pCharCtrl = pSvc->createCharacteristic(BLE_CHAR_CTRL_UUID, NIMBLE_PROPERTY::WRITE);
+    pCharCtrl->setCallbacks(&bleControlCb);
+
+    pBleServer->start();
+
+    NimBLEAdvertising *pAdv = NimBLEDevice::getAdvertising();
+    pAdv->addServiceUUID(BLE_SVC_UUID);
+    pAdv->setName("DualSense-TX");
+    pAdv->enableScanResponse(true);
+    pAdv->start();
+
+    bleActive = true;
+}
+
+void stopBle() {
+    if (!bleActive) return;
+    bleActive = false;
+    bleConnected = false;
+    bleSubscribed = false;
+    pBleServer = nullptr;
+    pCharTelem = nullptr;
+    pCharProf  = nullptr;
+    pCharSet   = nullptr;
+    pCharCtrl  = nullptr;
+    NimBLEDevice::deinit(true);
+}
+
+void sendBleTelemetry(uint32_t nowMs) {
+    if (!bleActive || !bleConnected || !bleSubscribed || !pCharTelem) return;
+
+    BleTelemetryPkt pkt;
+    for (int i = 0; i < 8; i++) pkt.chUs[i] = crsfToUs(rcChannels[i]);
+    pkt.r2Raw   = curR2Raw;
+    pkt.btnMask = curBtnMask;
+
+    uint8_t fl = 0;
+    if (controllerConnected) fl |= (1U << 0);
+    if (isArmed)             fl |= (1U << 1);
+    if (cfg.battEnabled)     fl |= (1U << 2);
+    if (dsBattValid)         fl |= (1U << 3);
+    fl |= ((dsBattState & 0x03U) << 4);
+    if (netCfg.bleInFlight)  fl |= (1U << 6);
+    pkt.flags = fl;
+
+    float txV = readBatteryVoltage();
+    pkt.txBattMv = (txV > 0.0f) ? (uint16_t)lroundf(txV * 1000.0f) : 0;
+    pkt.dsBattPct = dsBattPct;
+
+    bool battFresh = (lastBattTelemTime != 0) && (nowMs - lastBattTelemTime < 5000UL);
+    pkt.dronePackDeciV = battFresh ? (uint16_t)lroundf(dronePackV * 10.0f) : 0;
+    pkt.droneCells     = battFresh ? droneCells : 0;
+
+    bool attFresh = (lastAttTelemTime != 0) && (nowMs - lastAttTelemTime < 500UL);
+    if (attFresh) {
+        float cosTilt = constrain(cosf(attPitchRaw * 0.0001f) * cosf(attRollRaw * 0.0001f), -1.0f, 1.0f);
+        pkt.tiltDeg = (uint8_t)constrain((int)lroundf(acosf(cosTilt) * 57.29578f), 0, 180);
+    } else {
+        pkt.tiltDeg = 0xFF;
+    }
+
+    pkt.activeProfile = cfg.activeProfile;
+    pkt.freeHeapKB    = freeHeapKB;
+    pkt.minHeapKB     = minHeapKB;
+    pkt.loopCpuPct    = loopCpuPct;
+
+    pCharTelem->setValue((const uint8_t *)&pkt, sizeof(pkt));
+    pCharTelem->notify();
+}
+
+// ============================================================================
+// MINIMAL LOCAL WI-FI OTA FALLBACK SERVER
+// ============================================================================
+void setupLocalOtaWebRoutes() {
     server.on("/", HTTP_GET, []() {
         markActivity();
         server.send_P(200, "text/html", WEB_UI_HTML);
     });
 
-    server.on("/api/status", HTTP_GET, []() {
+    server.on("/api/net", HTTP_GET, []() {
         markActivity();
-        char buf[256];
-        snprintf(buf, sizeof(buf),
-            "{\"conn\":%d,\"mask\":%u,\"r2\":%u,\"rx\":%u,\"bEn\":%d,\"batt\":%.2f,\"ch\":[%u,%u,%u,%u,%u,%u,%u,%u]}",
-            controllerConnected ? 1 : 0, curBtnMask, curR2Raw, curRxRaw,
-            cfg.battEnabled ? 1 : 0, readBatteryVoltage(),
-            crsfToUs(rcChannels[0]), crsfToUs(rcChannels[1]), crsfToUs(rcChannels[2]), crsfToUs(rcChannels[3]),
-            crsfToUs(rcChannels[4]), crsfToUs(rcChannels[5]), crsfToUs(rcChannels[6]), crsfToUs(rcChannels[7]));
-        server.send(200, "application/json", buf);
-    });
+        const char *modeStr = wifiStaConnected ? (netCfg.useStaticIp ? "STA (Static)" : "STA (DHCP)") : "Temp AP";
+        String ip  = wifiStaConnected ? WiFi.localIP().toString()     : WiFi.softAPIP().toString();
+        String sub = wifiStaConnected ? WiFi.subnetMask().toString()  : String("255.255.255.0");
+        String gw  = wifiStaConnected ? WiFi.gatewayIP().toString()   : WiFi.softAPIP().toString();
+        String dns = wifiStaConnected ? WiFi.dnsIP().toString()       : String("0.0.0.0");
+        int rssi   = wifiStaConnected ? WiFi.RSSI() : 0;
 
-    server.on("/api/config", HTTP_GET, []() {
-        markActivity();
-        String s = "{\"activeProfile\":" + String(cfg.activeProfile) + ",\"binds\":{";
-        s += "\"arm\":" + String(cfg.binds.arm) + ",\"disarm\":" + String(cfg.binds.disarm);
-        s += ",\"disarm2\":" + String(cfg.binds.disarm2) + ",\"angle\":" + String(cfg.binds.angle);
-        s += ",\"horizon\":" + String(cfg.binds.horizon) + ",\"acro\":" + String(cfg.binds.acro);
-        s += ",\"beeper\":" + String(cfg.binds.beeper) + ",\"turtle\":" + String(cfg.binds.turtle);
-        s += ",\"roll\":" + String(cfg.binds.roll) + ",\"flip\":" + String(cfg.binds.flip);
-        s += ",\"wifi\":" + String(cfg.binds.wifi) + "},\"profiles\":[";
-        for (int p = 0; p < 3; p++) {
-            if (p > 0) s += ",";
-            s += "{\"r2Db\":" + String(cfg.profiles[p].r2Db);
-            s += ",\"tExpo\":" + String(cfg.profiles[p].tExpoPct / 100.0f, 2);
-            s += ",\"tCap\":" + String(cfg.profiles[p].tCapPct);
-            s += ",\"sDb\":" + String(cfg.profiles[p].sDb);
-            s += ",\"sExpo\":" + String(cfg.profiles[p].sExpoPct / 100.0f, 2);
-            s += ",\"l2Mode\":" + String(cfg.profiles[p].l2Mode);
-            s += ",\"r2Mode\":" + String(tcfg.profiles[p].r2Mode);
-            s += ",\"wpnStart\":" + String(tcfg.profiles[p].wpnStart);
-            s += ",\"wpnEnd\":" + String(tcfg.profiles[p].wpnEnd);
-            s += ",\"wpnStrength\":" + String(tcfg.profiles[p].wpnStrength);
-            s += ",\"rpmIdle\":" + String(tcfg.profiles[p].rpmIdle);
-            s += ",\"rpmMax\":" + String(tcfg.profiles[p].rpmMax) + ",\"z\":[";
-            for (int i = 0; i < 10; i++) { if (i > 0) s += ","; s += String(cfg.profiles[p].zones[i]); }
-            s += "]}";
-        }
-        s += "],\"wifi\":{\"hSsid\":\"" + String(cfg.homeSsid) + "\",\"hPass\":\"" + String(cfg.homePass);
-        s += "\",\"aSsid\":\"" + String(cfg.apSsid) + "\",\"aPass\":\"" + String(cfg.apPass) + "\"}";
-        s += ",\"batt\":{\"en\":" + String(cfg.battEnabled) + ",\"mult\":" + String(cfg.battMultPct) + "}}";
+        String s = "{";
+        s += "\"fw\":\"" + String(FW_VERSION) + "\"";
+        s += ",\"mode\":\"" + String(modeStr) + "\"";
+        s += ",\"ip\":\"" + ip + "\",\"sub\":\"" + sub + "\",\"gw\":\"" + gw + "\",\"dns\":\"" + dns + "\"";
+        s += ",\"rssi\":" + String(rssi);
+        s += ",\"heapKB\":" + String(freeHeapKB) + ",\"minHeapKB\":" + String(minHeapKB) + ",\"cpu\":" + String(loopCpuPct);
+        s += ",\"hSsid\":\"" + String(cfg.homeSsid) + "\",\"aSsid\":\"" + String(cfg.apSsid) + "\"";
+        s += ",\"useStat\":" + String(netCfg.useStaticIp);
+        s += ",\"sIp\":\"" + ipToStr(netCfg.staticIp) + "\",\"sSub\":\"" + ipToStr(netCfg.subnet) + "\"";
+        s += ",\"sGw\":\"" + ipToStr(netCfg.gateway) + "\",\"sDns\":\"" + ipToStr(netCfg.dns) + "\"}";
         server.send(200, "application/json", s);
-    });
-
-    server.on("/api/binds", HTTP_POST, []() {
-        markActivity();
-        uint16_t d1 = server.arg("disarm").toInt();
-        uint16_t d2 = server.arg("disarm2").toInt();
-        if (d1 == 0 && d2 == 0) { server.send(400, "text/plain", "Disarm required"); return; }
-        cfg.binds.arm     = server.arg("arm").toInt();
-        cfg.binds.disarm  = d1;
-        cfg.binds.disarm2 = d2;
-        cfg.binds.angle   = server.arg("angle").toInt();
-        cfg.binds.horizon = server.arg("horizon").toInt();
-        cfg.binds.acro    = server.arg("acro").toInt();
-        cfg.binds.beeper  = server.arg("beeper").toInt();
-        cfg.binds.turtle  = server.arg("turtle").toInt();
-        cfg.binds.roll    = server.arg("roll").toInt();
-        cfg.binds.flip    = server.arg("flip").toInt();
-        cfg.binds.wifi    = server.arg("wifi").toInt();
-        saveConfig();
-        server.send(200, "text/plain", "OK");
-    });
-
-    server.on("/api/profile", HTTP_POST, []() {
-        markActivity();
-        int idx = constrain(server.arg("idx").toInt(), 0, 2);
-        cfg.activeProfile = idx;
-        ProfileCfg &p = cfg.profiles[idx];
-        ProfileTriggerExt &pe = tcfg.profiles[idx];
-        p.r2Db     = constrain(server.arg("r2Db").toInt(), 0, 40);
-        p.tExpoPct = constrain(server.arg("tExpo").toInt(), 0, 90);
-        p.tCapPct  = constrain(server.arg("tCap").toInt(), 50, 100);
-        p.sDb      = constrain(server.arg("sDb").toInt(), 0, 20);
-        p.sExpoPct = constrain(server.arg("sExpo").toInt(), 0, 80);
-        p.l2Mode   = constrain(server.arg("l2Mode").toInt(), 0, 3);
-        if (server.hasArg("r2Mode"))      pe.r2Mode      = constrain(server.arg("r2Mode").toInt(), 0, 2);
-        if (server.hasArg("wpnStart"))    pe.wpnStart    = constrain(server.arg("wpnStart").toInt(), 0, 8);
-        if (server.hasArg("wpnEnd"))      pe.wpnEnd      = constrain(server.arg("wpnEnd").toInt(), (int)(pe.wpnStart + 1), 9);
-        if (pe.wpnEnd <= pe.wpnStart)     pe.wpnEnd      = constrain((int)(pe.wpnStart + 1), 1, 9);
-        if (server.hasArg("wpnStrength")) pe.wpnStrength = constrain(server.arg("wpnStrength").toInt(), 1, 7);
-        if (server.hasArg("rpmIdle"))     pe.rpmIdle     = constrain(server.arg("rpmIdle").toInt(), 0, 20000);
-        if (server.hasArg("rpmMax"))      pe.rpmMax      = constrain(server.arg("rpmMax").toInt(), (int)(pe.rpmIdle + 1000), 80000);
-        String zs = server.arg("z");
-        int pos = 0;
-        for (int i = 0; i < 10; i++) {
-            int comma = zs.indexOf(',', pos);
-            String tok = (comma == -1) ? zs.substring(pos) : zs.substring(pos, comma);
-            p.zones[i] = constrain(tok.toInt(), 0, 8);
-            if (comma == -1) break;
-            pos = comma + 1;
-        }
-        sendAdaptiveTriggerConfig(); // Apply live to DualSense immediately
-        if (server.arg("save").toInt() == 1) saveConfig();
-        server.send(200, "text/plain", "OK");
     });
 
     server.on("/api/wifi", HTTP_POST, []() {
         markActivity();
         strncpy(cfg.homeSsid, server.arg("hSsid").c_str(), sizeof(cfg.homeSsid) - 1);
-        strncpy(cfg.homePass, server.arg("hPass").c_str(), sizeof(cfg.homePass) - 1);
+        cfg.homeSsid[sizeof(cfg.homeSsid) - 1] = '\0';
+        if (server.arg("hPass").length() > 0) {
+            strncpy(cfg.homePass, server.arg("hPass").c_str(), sizeof(cfg.homePass) - 1);
+            cfg.homePass[sizeof(cfg.homePass) - 1] = '\0';
+        }
         String aSsid = server.arg("aSsid");
-        if (aSsid.length() > 0) strncpy(cfg.apSsid, aSsid.c_str(), sizeof(cfg.apSsid) - 1);
-        strncpy(cfg.apPass, server.arg("aPass").c_str(), sizeof(cfg.apPass) - 1);
+        if (aSsid.length() > 0) {
+            strncpy(cfg.apSsid, aSsid.c_str(), sizeof(cfg.apSsid) - 1);
+            cfg.apSsid[sizeof(cfg.apSsid) - 1] = '\0';
+        }
+        if (server.arg("aPass").length() > 0) {
+            strncpy(cfg.apPass, server.arg("aPass").c_str(), sizeof(cfg.apPass) - 1);
+            cfg.apPass[sizeof(cfg.apPass) - 1] = '\0';
+        }
+        netCfg.useStaticIp = server.arg("useStat").toInt() ? 1 : 0;
+        netCfg.staticIp    = strToIp(server.arg("sIp"),  netCfg.staticIp);
+        netCfg.subnet      = strToIp(server.arg("sSub"), netCfg.subnet);
+        netCfg.gateway     = strToIp(server.arg("sGw"),  netCfg.gateway);
+        netCfg.dns         = strToIp(server.arg("sDns"), netCfg.dns);
         saveConfig();
         server.send(200, "text/plain", "OK");
-    });
-
-    server.on("/api/batt", HTTP_POST, []() {
-        markActivity();
-        cfg.battEnabled = server.arg("en").toInt() ? 1 : 0;
-        cfg.battMultPct = constrain(server.arg("mult").toInt(), 100, 500);
-        battEmaSeeded = false; // Re-seed EMA with new calibration
-        saveConfig();
-        server.send(200, "text/plain", "OK");
-    });
-
-    server.on("/api/reset", HTTP_POST, []() {
-        markActivity();
-        loadDefaults();
-        loadTriggerExtDefaults();
-        saveConfig();
-        server.send(200, "text/plain", "OK");
-        delay(200);
-        ESP.restart();
     });
 
     server.on("/api/exit", HTTP_POST, []() {
         markActivity();
         server.send(200, "text/plain", "OK");
-        pendingWifiStop = true;
+        pendingWifiExitReboot = true;
     });
 
-    // Web OTA Upload Endpoint
     server.on("/update", HTTP_POST, []() {
         markActivity();
         bool ok = !Update.hasError();
@@ -899,50 +1452,29 @@ void setupWebRoutes() {
     });
 }
 
-void stopTuningWifi() {
-    server.stop();
-    MDNS.end();
-    WiFi.disconnect(true);
-    WiFi.softAPdisconnect(true);
-    WiFi.mode(WIFI_OFF);
-    wifiActive = false;
-    autoWifiMode = false;
-    pendingWifiStop = false;
-    if (controllerConnected) sendAdaptiveTriggerConfig(); // Restore center LED
-}
-
-void startTuningWifi(bool isAuto) {
+void startLocalWifiOta() {
+    if (wifiActive) return;
     isArmed = false;
+
+    // Strict radio coexistence: fully deinit NimBLE before enabling Wi-Fi
+    stopBle();
+
     wifiActive = true;
-    autoWifiMode = isAuto;
+    wifiStaConnected = false;
     if (controllerConnected) sendAdaptiveTriggerConfig(); // Switch player LEDs
 
-    bool joinedHome = false;
-    if (strlen(cfg.homeSsid) > 0) {
-        WiFi.mode(WIFI_STA);
-        WiFi.begin(cfg.homeSsid, cfg.homePass);
-        uint32_t t0 = millis();
-        while (WiFi.status() != WL_CONNECTED && (millis() - t0 < 10000)) {
-            // Keep USB Host active so plugging in a DualSense aborts auto-Wi-Fi immediately
-            uint32_t event_flags;
-            usb_host_lib_handle_events(0, &event_flags);
-            usb_host_client_handle_events(client_hdl, 0);
-            if (autoWifiMode && controllerConnected) {
-                stopTuningWifi();
-                return;
-            }
-            delay(50);
-        }
-        joinedHome = (WiFi.status() == WL_CONNECTED);
-    }
-    if (!joinedHome) {
+    wifiStaConnected = connectStaWifi(10000UL, true);
+    if (!wifiStaConnected) {
         WiFi.mode(WIFI_AP);
         if (strlen(cfg.apPass) >= 8) WiFi.softAP(cfg.apSsid, cfg.apPass);
         else                         WiFi.softAP(cfg.apSsid);
+        netCfg.lastMode = 3;
     }
+
     MDNS.begin("dualsense-tx");
-    setupWebRoutes();
+    setupLocalOtaWebRoutes();
     server.begin();
+    markActivity();
 }
 
 // ============================================================================
@@ -957,7 +1489,9 @@ void usb_in_xfer_cb(usb_transfer_t *transfer) {
     }
 }
 
-void usb_out_xfer_cb(usb_transfer_t *transfer) {}
+void usb_out_xfer_cb(usb_transfer_t *transfer) {
+    outXferBusy = false;
+}
 
 void client_event_cb(const usb_host_client_event_msg_t *event_msg, void *arg) {
     if (event_msg->event == USB_HOST_CLIENT_EVENT_NEW_DEV) {
@@ -977,10 +1511,6 @@ void client_event_cb(const usb_host_client_event_msg_t *event_msg, void *arg) {
                     rampActive = false;
                     isArmed = false;
                     markActivity();
-                    // If WebUI auto-started while idle/charging, turn Wi-Fi OFF immediately for flight
-                    if (wifiActive && autoWifiMode) {
-                        pendingWifiStop = true;
-                    }
                     in_xfer->device_handle = dev_hdl;
                     in_xfer->bEndpointAddress = ep_in_addr;
                     in_xfer->num_bytes = 64;
@@ -996,6 +1526,11 @@ void client_event_cb(const usb_host_client_event_msg_t *event_msg, void *arg) {
         droneCells = 0;
         lastBattLedZone = 0xFF;
         lowBattRumbleOn = false;
+        dsBattValid = false;
+        dsBattPct = 0;
+        dsBattState = 0;
+        outXferBusy = false;
+        outXferPending = false;
         dsHidState.rumbleLeft = 0;
         dsHidState.rumbleRight = 0;
         usbDiagState = 1;
@@ -1011,6 +1546,7 @@ void client_event_cb(const usb_host_client_event_msg_t *event_msg, void *arg) {
 // IDLE DEEP SLEEP (PRE-OPTION 3)
 // ============================================================================
 void enterIdleDeepSleep() {
+    stopBle();
     WiFi.disconnect(true);
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_OFF);
@@ -1039,6 +1575,13 @@ void setup() {
 
     loadConfig();
 
+    // Clean-Heap Reboot-to-OTA Flow (before starting USB-Host or NimBLE)
+    if (netCfg.otaPending == 1) {
+        netCfg.otaPending = 0;
+        saveNetConfig(); // Clear immediately to prevent boot loops
+        runGithubPullOta();
+    }
+
     rcChannels[0] = CRSF_CHANNEL_MID;
     rcChannels[1] = CRSF_CHANNEL_MID;
     rcChannels[2] = CRSF_CHANNEL_MIN;
@@ -1064,12 +1607,20 @@ void setup() {
     in_xfer->callback = usb_in_xfer_cb;
     usb_host_transfer_alloc(64, 0, &out_xfer);
     out_xfer->callback = usb_out_xfer_cb;
+
+    // Start NimBLE Peripheral (primary tuner & telemetry)
+    startBle();
+
+    // Mark OTA app valid once USB-Host and NimBLE initialize cleanly (rollback protection)
+    esp_ota_mark_app_valid_cancel_rollback();
 }
 
 void loop() {
+    uint32_t loopStartUs = micros();
+
     // 0. Yellow User LED Diagnostic State
     if (wifiActive) {
-        // Double-blink pattern while Wi-Fi Tuning Mode is ON
+        // Double-blink pattern while Local Wi-Fi OTA Mode is ON
         uint32_t m = millis() % 1000;
         bool on = (m < 80) || (m >= 160 && m < 240);
         digitalWrite(LED_BUILTIN, on ? LOW : HIGH);
@@ -1089,23 +1640,70 @@ void loop() {
     usb_host_client_handle_events(client_hdl, 0);
     pollCrsfTelemetry();
 
-    // 1b. Periodic Dongle Battery ADC Sampling (4Hz EMA update)
+    // 1b. Periodic Dongle Battery ADC Sampling (4Hz EMA update) & Heap Diagnostics (2Hz)
     uint32_t nowMs = millis();
     if (cfg.battEnabled && (nowMs - lastBattSampleTime >= 250UL)) {
         lastBattSampleTime = nowMs;
         sampleBatteryVoltage();
     }
-
-    // 2. Auto-start WebUI after 15s if no DualSense connected since boot (charging/bench)
-    if (!everConnected && !autoWifiAttempted && !wifiActive && (nowMs - bootTime >= AUTO_WIFI_DELAY_MS)) {
-        autoWifiAttempted = true;
-        startTuningWifi(true);
+    if (nowMs - lastDiagSampleTime >= 500UL) {
+        lastDiagSampleTime = nowMs;
+        freeHeapKB = (uint16_t)(ESP.getFreeHeap() / 1024U);
+        minHeapKB  = (uint16_t)(ESP.getMinFreeHeap() / 1024U);
     }
 
-    // 3. Handle Disarmed-Only Wi-Fi Tuning Mode Transitions
-    if (pendingWifiStart) { pendingWifiStart = false; startTuningWifi(false); }
-    if (pendingWifiStop)  { pendingWifiStop = false;  stopTuningWifi();  }
-    if (wifiActive)       { server.handleClient(); }
+    // 2. Handle Deferred BLE / NVS / Local Wi-Fi OTA / Reboot Actions
+    if (pendingNvsSave) {
+        pendingNvsSave = false;
+        saveConfig();
+    }
+    if (pendingTriggerApply) {
+        pendingTriggerApply = false;
+        if (controllerConnected) sendAdaptiveTriggerConfig();
+    }
+    if (pendingFactoryReset) {
+        pendingFactoryReset = false;
+        loadDefaults();
+        loadTriggerExtDefaults();
+        loadNetDefaults();
+        saveConfig();
+        delay(150);
+        ESP.restart();
+    }
+    if (pendingRestart && (int32_t)(nowMs - restartScheduleTime) >= 0) {
+        pendingRestart = false;
+        ESP.restart();
+    }
+    if (pendingWifiStart && !isArmed) {
+        pendingWifiStart = false;
+        startLocalWifiOta();
+    }
+    if (pendingWifiExitReboot) {
+        pendingWifiExitReboot = false;
+        delay(150);
+        ESP.restart();
+    }
+    if (wifiActive) {
+        server.handleClient();
+    }
+
+    // 3. Handle Arm/Disarm BLE Radio Coexistence
+    if (isArmed != prevArmedState) {
+        prevArmedState = isArmed;
+        if (isArmed) {
+            if (netCfg.bleInFlight == 0) {
+                stopBle();
+            } else if (bleActive) {
+                NimBLEDevice::setPower(-6);
+            }
+        } else if (!wifiActive) {
+            if (netCfg.bleInFlight == 0 && !bleActive) {
+                startBle();
+            } else if (bleActive) {
+                NimBLEDevice::setPower(3);
+            }
+        }
+    }
 
     // 4. Configure Adaptive Triggers once DualSense packets start arriving
     if (controllerConnected && !triggerConfigured && (nowMs - lastInputPacketTime < 100)) {
@@ -1115,6 +1713,18 @@ void loop() {
 
     // 4b. Rate-Limited Drone Battery Feedback (Lightbar + Low-Cell Rumble)
     updateDroneBatteryFeedback();
+
+    // 4c. Flush Deferred DualSense HID Output Report once out_xfer completes
+    if (!outXferBusy && outXferPending && controllerConnected) {
+        outXferPending = false;
+        sendDualSenseHidReport();
+    }
+
+    // 4d. NimBLE 10 Hz Packed Telemetry Notify
+    if (bleActive && bleConnected && bleSubscribed && (nowMs - lastBleNotifyTime >= 100UL)) {
+        lastBleNotifyTime = nowMs;
+        sendBleTelemetry(nowMs);
+    }
 
     // 5. Watchdog: Level-Only Soft-Landing Ramp or Instant Disarm on USB Disconnect
     bool usbLost = !controllerConnected || (nowMs - lastInputPacketTime > 150UL);
@@ -1180,7 +1790,8 @@ void loop() {
     }
 
     // 5b. 3-Minute Idle Deep-Sleep Timer (Pre-Option 3)
-    if (!controllerConnected && !rampActive && (nowMs - lastActivityTime >= IDLE_SLEEP_TIMEOUT_MS)) {
+    uint32_t sleepNow = millis();
+    if (!controllerConnected && !rampActive && (sleepNow - lastActivityTime >= IDLE_SLEEP_TIMEOUT_MS)) {
         enterIdleDeepSleep();
     }
 
@@ -1190,4 +1801,11 @@ void loop() {
         lastCrsfTime = now;
         sendCrsfChannels();
     }
+
+    // 7. Measure Active Loop Execution Time (% of 4000 us 250Hz frame budget, EMA-smoothed)
+    uint32_t loopDurUs = micros() - loopStartUs;
+    float instPct = ((float)loopDurUs / 4000.0f) * 100.0f;
+    if (instPct > 100.0f) instPct = 100.0f;
+    loopCpuEmaPct = 0.05f * instPct + 0.95f * loopCpuEmaPct;
+    loopCpuPct = (uint8_t)lroundf(loopCpuEmaPct);
 }

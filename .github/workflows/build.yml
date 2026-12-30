@@ -11,6 +11,9 @@ on:
       - '.github/workflows/build.yml'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -21,6 +24,13 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Compute short commit SHA
+        id: vars
+        shell: bash
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Cache PlatformIO packages
         uses: actions/cache@v4
@@ -39,7 +49,95 @@ jobs:
         run: pip install --upgrade platformio
 
       - name: Build firmware
-        run: pio run
+        shell: bash
+        env:
+          PLATFORMIO_BUILD_FLAGS: -DFW_VERSION=\"${{ steps.vars.outputs.short_sha }}\"
+        run: |
+          set -o pipefail
+          pio run | tee build.log
+
+      - name: Generate version.json
+        shell: bash
+        run: |
+          printf '{"sha":"%s","file":"firmware.bin"}\n' "${{ steps.vars.outputs.short_sha }}" > version.json
+
+      - name: Update README firmware footprint stats
+        working-directory: .
+        env:
+          SHORT_SHA: ${{ steps.vars.outputs.short_sha }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import os
+          import re
+          from pathlib import Path
+
+          log_text = Path("Firmware/DualSense_ELRS_Dongle/build.log").read_text(encoding="utf-8", errors="replace")
+
+          ram_m = re.search(r"RAM:\s+\[.*?\]\s+([\d.]+)%\s+\(used\s+(\d+)\s+bytes\s+from\s+(\d+)\s+bytes\)", log_text)
+          flash_m = re.search(r"Flash:\s+\[.*?\]\s+([\d.]+)%\s+\(used\s+(\d+)\s+bytes\s+from\s+(\d+)\s+bytes\)", log_text)
+          if not ram_m or not flash_m:
+              raise SystemExit("Failed to parse RAM/Flash usage from build.log")
+
+          ram_pct, ram_used, ram_total = float(ram_m.group(1)), int(ram_m.group(2)), int(ram_m.group(3))
+          flash_pct, flash_used, flash_total = float(flash_m.group(1)), int(flash_m.group(2)), int(flash_m.group(3))
+
+          def make_bar(pct: float, width: int = 20) -> str:
+              filled = max(0, min(width, round(pct / 100.0 * width)))
+              return "█" * filled + "░" * (width - filled)
+
+          sha = os.environ["SHORT_SHA"]
+          ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+          block = "\n".join([
+              "<!-- BUILD_STATS_START -->",
+              "| Resource | Usage | Bar |",
+              "| :--- | :--- | :--- |",
+              f"| **Flash (OTA App Slot)** | `{flash_used:,} / {flash_total:,} bytes` (**{flash_pct:.1f}%**) | `{make_bar(flash_pct)}` |",
+              f"| **Static RAM (DRAM)** | `{ram_used:,} / {ram_total:,} bytes` (**{ram_pct:.1f}%**) | `{make_bar(ram_pct)}` |",
+              "| **Estimated Runtime CPU (Flight 250 Hz)** | ~5–10% Core 1 for 250Hz CRSF + USB-Host; Core 0 handles NimBLE/Wi-Fi | `██░░░░░░░░░░░░░░░░░░` |",
+              "",
+              f"*Last built commit:* `{sha}` · *Updated:* {ts}",
+              "<!-- BUILD_STATS_END -->",
+          ])
+
+          readme_path = Path("README.md") if Path("README.md").exists() else Path("readme.md")
+          text = readme_path.read_text(encoding="utf-8")
+          updated, count = re.subn(
+              r"<!-- BUILD_STATS_START -->.*?<!-- BUILD_STATS_END -->",
+              block,
+              text,
+              count=1,
+              flags=re.DOTALL,
+          )
+          if count != 1:
+              raise SystemExit(f"BUILD_STATS markers not found in {readme_path}")
+          readme_path.write_text(updated, encoding="utf-8")
+          print(f"Updated {readme_path} with Flash {flash_pct:.1f}% / RAM {ram_pct:.1f}% ({sha})")
+          PY
+
+      - name: Commit updated README stats
+        working-directory: .
+        run: |
+          README_FILE="readme.md"
+          [ -f "README.md" ] && README_FILE="README.md"
+          if ! git diff --quiet -- "$README_FILE"; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add "$README_FILE"
+            git commit -m "chore: update firmware footprint stats [skip ci]"
+            git push
+          fi
+
+      - name: Publish rolling latest GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: DualSense-TX Latest
+          overwrite_files: true
+          files: |
+            Firmware/DualSense_ELRS_Dongle/.pio/build/seeed_xiao_esp32s3/firmware.bin
+            Firmware/DualSense_ELRS_Dongle/version.json
 
       - name: Upload OTA firmware.bin
         uses: actions/upload-artifact@v4

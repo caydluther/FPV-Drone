@@ -1,0 +1,19 @@
+{
+  "name": "DualSense-TX Tuner",
+  "short_name": "DualSense-TX",
+  "description": "Offline-capable Web Bluetooth tuner and telemetry dashboard for DualSense-TX ESP32-S3 ELRS transmitter",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0f172a",
+  "theme_color": "#0b1120",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
