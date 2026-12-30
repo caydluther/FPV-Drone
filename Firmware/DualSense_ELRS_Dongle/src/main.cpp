@@ -261,6 +261,7 @@ bool wifiStaConnected = false;
 // Deferred cross-core / mode-transition flags
 volatile bool pendingWifiStart = false;
 volatile bool pendingWifiExitReboot = false;
+volatile bool pendingWifiTest = false;
 volatile bool pendingTriggerApply = false;
 volatile bool pendingNvsSave = false;
 volatile bool pendingFactoryReset = false;
@@ -1083,6 +1084,18 @@ void runGithubPullOta() {
     ESP.restart();
 }
 
+void runWifiTestAndCache() {
+    digitalWrite(LED_BUILTIN, LOW); // ON
+    if (strlen(cfg.homeSsid) > 0) {
+        connectStaWifi(15000UL, false); // Honors DHCP/Static IP and caches lease in NetConfig NVS
+    }
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    digitalWrite(LED_BUILTIN, HIGH);
+    delay(150);
+    ESP.restart();
+}
+
 // ============================================================================
 // NIMBLE GATT PERIPHERAL (PRIMARY TUNER & TELEMETRY)
 // ============================================================================
@@ -1271,6 +1284,9 @@ class TxControlCb : public NimBLECharacteristicCallbacks {
             pendingNvsSave = true;
             pendingRestart = true;
             restartScheduleTime = millis() + 200UL;
+        } else if (op == 0x06) {
+            // Test Wi-Fi / Refresh Cached Network Lease (no OTA)
+            pendingWifiTest = true;
         }
     }
 };
@@ -1582,6 +1598,17 @@ void setup() {
         runGithubPullOta();
     }
 
+    // Dedicated Test Wi-Fi / Refresh Network Flow (no GitHub OTA)
+    prefs.begin("dstx", true);
+    uint8_t wifiTestPending = prefs.getUChar("wtest", 0);
+    prefs.end();
+    if (wifiTestPending == 1) {
+        prefs.begin("dstx", false);
+        prefs.putUChar("wtest", 0); // Clear immediately to prevent boot loops
+        prefs.end();
+        runWifiTestAndCache();
+    }
+
     rcChannels[0] = CRSF_CHANNEL_MID;
     rcChannels[1] = CRSF_CHANNEL_MID;
     rcChannels[2] = CRSF_CHANNEL_MIN;
@@ -1669,6 +1696,14 @@ void loop() {
         saveConfig();
         delay(150);
         ESP.restart();
+    }
+    if (pendingWifiTest && !isArmed) {
+        pendingWifiTest = false;
+        prefs.begin("dstx", false);
+        prefs.putUChar("wtest", 1);
+        prefs.end();
+        pendingRestart = true;
+        restartScheduleTime = millis() + 200UL;
     }
     if (pendingRestart && (int32_t)(nowMs - restartScheduleTime) >= 0) {
         pendingRestart = false;

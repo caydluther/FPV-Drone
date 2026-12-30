@@ -36,7 +36,7 @@ Custom ESP32-S3 firmware (`DualSense-TX`) converting a PS5 DualSense controller 
     * `...0001` (`NOTIFY`, 10 Hz when subscribed): packed `BleTelemetryPkt` (`chUs[8]`, `r2Raw`, `btnMask`, `flags`, `txBattMv`, `dsBattPct`, `dronePackDeciV`, `droneCells`, `tiltDeg`, `activeProfile`, `freeHeapKB`, `minHeapKB`, `loopCpuPct`).
     * `...0002` (`READ`/`WRITE`): packed `BleProfilePkt` (active profile + R2 trigger extension + `saveFlag`); writes immediately apply adaptive triggers and save NVS if `saveFlag == 1`.
     * `...0003` (`READ`/`WRITE`): packed `BleSettingsPkt` (binds, `battEnabled`/`battMultPct`, `bleInFlight`, `homeSsid`/`homePass`, `NetConfig` DHCP/Static + cached `ipconfig`, `ghRepo`/`ghToken`, and read-only `FW_VERSION`).
-    * `...0004` (`WRITE`): control opcodes (`0x01` Save NVS, `0x02 <idx>` Switch Profile, `0x03` Enter Local Wi-Fi OTA, `0x04` Factory Reset, `0x05` Trigger GitHub Pull-OTA).
+    * `...0004` (`WRITE`): control opcodes (`0x01` Save NVS, `0x02 <idx>` Switch Profile, `0x03` Enter Local Wi-Fi OTA, `0x04` Factory Reset, `0x05` Trigger GitHub Pull-OTA, `0x06` Test Wi-Fi / Refresh Cached IP Lease).
   * **Hard Safety & `bleInFlight` Read-Only Mode:** All GATT writes to `...0002`/`...0003`/`...0004` are rejected whenever `isArmed == true`. When `bleInFlight == 0` (default), BLE stops completely on arm and restarts on disarm. When `bleInFlight == 1`, BLE stays active while armed at `-6 dBm` in read-only telemetry mode.
   * **Strict Radio Coexistence:** BLE and Wi-Fi never run simultaneously—`NimBLEDevice::deinit(true)` is called before starting Local Wi-Fi OTA; exiting Local Wi-Fi OTA reboots cleanly into BLE mode.
 * **Network NVS Config (`NetConfig`, key `"netcfg"`, magic `0xD5E30001`) & Local Wi-Fi OTA Fallback:**
