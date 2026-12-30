@@ -983,12 +983,30 @@ async function triggerWifiTest(){
   }catch(e){toast('Failed: '+e.message);}
 }
 
+function isValidIpv4(ip){
+  if(!ip||ip==='0.0.0.0')return false;
+  const p=ip.trim().split('.');
+  return p.length===4&&p.every(x=>/^\d+$/.test(x)&&+x>=0&&+x<=255);
+}
+
 async function triggerLocalWifiOta(){
   if(live.armed||!chCtrl){toast('Connect BLE while disarmed first');return;}
-  if(!confirm('Stop BLE and start Local Wi-Fi OTA mode (http://dualsense-tx.local or 192.168.4.1)?'))return;
+  let targetUrl='http://dualsense-tx.local';
+  let msg='';
+  if(setCfg.useStaticIp===1&&isValidIpv4(setCfg.staticIp)){
+    targetUrl='http://'+setCfg.staticIp.trim();
+    msg=`Stop BLE and start Local Wi-Fi OTA mode?\n\nOpen: ${targetUrl}\nmDNS: http://dualsense-tx.local\nAP Fallback: http://192.168.4.1`;
+  }else if(setCfg.useStaticIp===0&&isValidIpv4(setCfg.lastIp)){
+    targetUrl='http://'+setCfg.lastIp.trim();
+    msg=`Stop BLE and start Local Wi-Fi OTA mode?\n\nOpen: ${targetUrl}\nmDNS: http://dualsense-tx.local\nAP Fallback: http://192.168.4.1`;
+  }else{
+    msg='Stop BLE and start Local Wi-Fi OTA mode?\n\nOpen: http://dualsense-tx.local\nAP Fallback: http://192.168.4.1';
+  }
+  if(!confirm(msg))return;
   try{
     await chCtrl.writeValue(new Uint8Array([0x03]));
-    toast('Entering Local Wi-Fi OTA mode...');
+    const suffix=targetUrl==='http://dualsense-tx.local'?' (AP fallback: http://192.168.4.1)':' (or http://dualsense-tx.local)';
+    toast(`Local Wi-Fi OTA starting — open ${targetUrl}${suffix}`);
   }catch(e){toast('Failed: '+e.message);}
 }
 
