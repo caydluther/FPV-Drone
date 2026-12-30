@@ -4,21 +4,19 @@ on:
   push:
     branches: [ main ]
     paths:
-      - 'src/**'
-      - 'include/**'
-      - 'lib/**'
-      - 'platformio.ini'
+      - 'Firmware/DualSense_ELRS_Dongle/src/**'
+      - 'Firmware/DualSense_ELRS_Dongle/include/**'
+      - 'Firmware/DualSense_ELRS_Dongle/lib/**'
+      - 'Firmware/DualSense_ELRS_Dongle/platformio.ini'
       - '.github/workflows/build.yml'
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    # If your PlatformIO project lives in a subfolder (e.g., DualSense-TX/),
-    # uncomment the two lines below:
-    # defaults:
-    #   run:
-    #     working-directory: DualSense-TX
+    defaults:
+      run:
+        working-directory: Firmware/DualSense_ELRS_Dongle
 
     steps:
       - name: Checkout repository
@@ -28,7 +26,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.platformio
-          key: ${{ runner.os }}-pio-${{ hashFiles('**/platformio.ini') }}
+          key: ${{ runner.os }}-pio-${{ hashFiles('Firmware/DualSense_ELRS_Dongle/platformio.ini') }}
           restore-keys: |
             ${{ runner.os }}-pio-
 
@@ -47,6 +45,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: DualSense-TX-firmware
-          path: "**/.pio/build/*/firmware.bin"
+          path: Firmware/DualSense_ELRS_Dongle/.pio/build/seeed_xiao_esp32s3/firmware.bin
           if-no-files-found: error
           retention-days: 30
