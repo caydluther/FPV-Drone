@@ -6,6 +6,11 @@ All notable changes to **FPV-Drone & DualSense-TX** are documented in this file,
 
 ## [Unreleased]
 
+### Public Release Prep & GitHub Pages Consolidation
+- **Added** `.github/workflows/pages.yml` to deploy `web_tuner/` directly to GitHub Pages (`https://caydluther.github.io/FPV-Drone/`).
+- **Changed** `readme.md` and `GEMINI.md` to reference `https://caydluther.github.io/FPV-Drone/` and document blank `ghToken` Pull-OTA for the public repository.
+- **Fixed** pre-public privacy audit findings by scrubbing Windows `.lnk` shortcuts (`Firmware/Betaflight.lnk`, `Firmware/ExpressLRS Configurator.lnk`) and personal commit author email from git history.
+
 ### Firmware Stability, DualSense Battery & USB Transfer Guard
 - **Fixed** an unsigned integer underflow in `loop()` step 5b that could trigger immediate idle deep sleep after `markActivity()` updated `lastActivityTime`, by capturing a fresh `sleepNow = millis()` before the timeout check and calling `markActivity()` after Wi-Fi startup.
 - **Added** DualSense controller battery level and charging-state decoding from byte `53` of USB Input Report `0x01` (`dsBattValid`, `dsBattPct`, `dsBattState`), reset cleanly on USB disconnect.

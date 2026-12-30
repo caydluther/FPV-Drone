@@ -7,7 +7,10 @@ Custom ESP32-S3 firmware (`DualSense-TX`) converting a PS5 DualSense controller 
   * `platformio.ini` — Board config (`seeed_xiao_esp32s3`, `default_8MB.csv`, `NimBLE-Arduino@^2.1.2`, peripheral-only flags)
   * `src/main.cpp` — USB-Host DualSense, CRSF TX/RX, NimBLE GATT peripheral, NVS config (`cfg`/`tcfg`/`netcfg`), watchdog, deep sleep, GitHub Pull-OTA, minimal Local Wi-Fi OTA server
   * `include/web_ui.h` — Minimal (`< 4 KB`) Local Wi-Fi OTA, DHCP/Static IP config, and live `ipconfig`/heap/CPU diagnostics page (`WEB_UI_HTML`)
-* **CI/CD:** `.github/workflows/build.yml` — Auto-builds `firmware.bin` with injected `FW_VERSION`, updates `readme.md` footprint bars, and publishes rolling `latest` GitHub Releases (`firmware.bin` + `version.json`)
+* **Web Bluetooth Tuner (Offline PWA):** `web_tuner/` (`index.html`, `sw.js`, `manifest.json`, `icon.svg`) — Deployed directly to `https://caydluther.github.io/FPV-Drone/` via `.github/workflows/pages.yml`
+* **CI/CD:**
+  * `.github/workflows/build.yml` — Auto-builds `firmware.bin` with injected `FW_VERSION`, updates `readme.md` footprint bars, and publishes rolling `latest` GitHub Releases (`firmware.bin` + `version.json`)
+  * `.github/workflows/pages.yml` — Deploys `./web_tuner` to GitHub Pages (`https://caydluther.github.io/FPV-Drone/`) on pushes touching `web_tuner/**`
 * **CAD / Printables:** `Printables/` — OpenSCAD & STL files for drone frame and dongle enclosure
 * **Legacy 4S Reference Docs (Do NOT override 3S firmware defaults):** `130mm 4S Toothpick & DualSense Dongle Build Manual.pdf`, `Firmware/petg_toothpick_4s.txt`
 
@@ -37,10 +40,10 @@ Custom ESP32-S3 firmware (`DualSense-TX`) converting a PS5 DualSense controller 
   * **Hard Safety & `bleInFlight` Read-Only Mode:** All GATT writes to `...0002`/`...0003`/`...0004` are rejected whenever `isArmed == true`. When `bleInFlight == 0` (default), BLE stops completely on arm and restarts on disarm. When `bleInFlight == 1`, BLE stays active while armed at `-6 dBm` in read-only telemetry mode.
   * **Strict Radio Coexistence:** BLE and Wi-Fi never run simultaneously—`NimBLEDevice::deinit(true)` is called before starting Local Wi-Fi OTA; exiting Local Wi-Fi OTA reboots cleanly into BLE mode.
 * **Network NVS Config (`NetConfig`, key `"netcfg"`, magic `0xD5E30001`) & Local Wi-Fi OTA Fallback:**
-  * Persists DHCP/Static IP settings (`useStaticIp`, `staticIp`, `subnet`, `gateway`, `dns`), cached last-known STA lease (`lastIp`, `lastSubnet`, `lastGateway`, `lastDns`, `lastRssi`, `lastMode`), `bleInFlight`, `otaPending`, `ghRepo`, and optional `ghToken` (never hardcoded).
+  * Persists DHCP/Static IP settings (`useStaticIp`, `staticIp`, `subnet`, `gateway`, `dns`), cached last-known STA lease (`lastIp`, `lastSubnet`, `lastGateway`, `lastDns`, `lastRssi`, `lastMode`), `bleInFlight`, `otaPending`, `ghRepo`, and optional `ghToken` (never hardcoded; leave blank for public `caydluther/FPV-Drone`).
   * Entered disarmed via BLE opcode `0x03` or holding `CREATE + OPTIONS` for 2s; serves minimal `< 4 KB` `include/web_ui.h` with `/update`, `/api/net` (live `ipconfig` + heap/CPU diagnostics), `/api/wifi`, and `/api/exit`.
 * **1-Tap GitHub Releases Pull-OTA & Rollback Protection:**
-  * Triggered via BLE opcode `0x05` (`otaPending = 1`, save NVS, `ESP.restart()`).
+  * Triggered via BLE opcode `0x05` (`otaPending = 1`, save NVS, `ESP.restart()`). Because `caydluther/FPV-Drone` is public, `ghToken` / PAT can be left blank.
   * On boot before starting USB-Host or NimBLE, clears `otaPending = 0` in NVS immediately (preventing boot loops), connects to Home Wi-Fi (15s timeout, honoring Static/DHCP), fetches `version.json` from the `latest` release via `WiFiClientSecure` + `HTTPClient` (`HTTPC_STRICT_FOLLOW_REDIRECTS` + optional `Authorization: Bearer <ghToken>`), streams `firmware.bin` into `Update` if `sha != FW_VERSION` while blinking `LED_BUILTIN` rapidly, and reboots.
   * Calls `esp_ota_mark_app_valid_cancel_rollback()` at the end of normal `setup()` after USB-Host and NimBLE initialize cleanly so any boot-crashing build auto-reverts to the previous OTA slot.
 * **Dongle Battery Monitoring (`D0`) & Runtime Diagnostics:** `analogReadMilliVolts(D0)` 16-sample burst average at 4 Hz, configurable NVS divider ratio (`2.00x` default), seeded EMA (`alpha = 0.10f`), plus EMA-smoothed `loop()` CPU % of the `4000 us` 250 Hz frame budget and `ESP.getFreeHeap()` / `ESP.getMinFreeHeap()`.
