@@ -1,0 +1,65 @@
+# =====================================================================
+# BETAFLIGHT 4.4 / 4.5 PRESET: 130mm PETG 4S TOOTHPICK + DUALSENSE ELRS
+# Target: SPEEDYBEEF405MINI | ESC: BLS 35A Mini V2 (Bluejay 48kHz)
+# =====================================================================
+
+# --- 1. ENABLE UART2 FOR ELRS CRSF & KEEP UART4 FOR BLUETOOTH ---
+serial 1 64 115200 57600 0 115200
+serial 3 1 115200 57600 0 115200
+feature RX_SERIAL
+set serialrx_provider = CRSF
+map AETR1234
+
+# --- 2. MOTOR PROTOCOL & BIDIRECTIONAL DSHOT (AFTER FLASHING BLUEJAY) ---
+set motor_pwm_protocol = DSHOT300
+set dshot_bidir = ON
+set motor_poles = 12
+set props_reversed = ON
+
+# --- 3. CURRENT SENSOR CALIBRATION (SPEEDYBEE BLS 35A MINI V2) ---
+set current_meter = ADC
+set ibata_scale = 250
+set ibata_offset = -500
+
+# --- 4. PETG FRAME ANTI-RESONANCE FILTER PROFILE ---
+set dyn_notch_count = 3
+set dyn_notch_q = 400
+set dyn_notch_min_hz = 70
+set dyn_notch_max_hz = 500
+set gyro_lpf1_static_hz = 200
+set gyro_lpf2_static_hz = 400
+set dterm_lpf1_dyn_min_hz = 65
+set dterm_lpf1_dyn_max_hz = 130
+
+# --- 5. CONSERVATIVE STARTING PID PROFILE (150g 4S 3-INCH) ---
+set p_pitch = 44
+set i_pitch = 78
+set d_pitch = 36
+set d_min_pitch = 26
+set f_pitch = 115
+
+set p_roll = 40
+set i_roll = 72
+set d_roll = 32
+set d_min_roll = 23
+set f_roll = 110
+
+set p_yaw = 40
+set i_yaw = 72
+set f_yaw = 100
+
+# --- 6. PS5 DUALSENSE AUX SWITCH MAPPING ---
+aux 0 0 0 1700 2100 0 0
+aux 1 1 1 900 1300 0 0
+aux 2 2 1 1300 1700 0 0
+aux 3 13 2 1700 2100 0 0
+aux 4 35 3 1700 2100 0 0
+
+# --- 7. SAFETY, FAILSAFE & 4S BATTERY ALERTS ---
+set small_angle = 180
+set vbat_min_cell_voltage = 330
+set vbat_warning_cell_voltage = 350
+set vbat_max_cell_voltage = 425
+set failsafe_procedure = DROP
+
+save
