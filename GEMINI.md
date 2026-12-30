@@ -6,7 +6,7 @@ Custom ESP32-S3 firmware (`DualSense-TX`) converting a PS5 DualSense controller 
 * **PlatformIO Project Root:** `Firmware/DualSense_ELRS_Dongle/`
   * `platformio.ini` — Board config (`seeed_xiao_esp32s3`, `default_8MB.csv`, `NimBLE-Arduino@^2.1.2`, peripheral-only flags)
   * `src/main.cpp` — USB-Host DualSense, CRSF TX/RX, NimBLE GATT peripheral, NVS config (`cfg`/`tcfg`/`netcfg`), watchdog, deep sleep, GitHub Pull-OTA, minimal Local Wi-Fi OTA server
-  * `include/web_ui.h` — Minimal (`< 4 KB`) Local Wi-Fi OTA, DHCP/Static IP config, and live `ipconfig`/heap/CPU diagnostics page (`WEB_UI_HTML`)
+  * `include/web_ui.h` — Minimal (`< 4 KB`) Local Wi-Fi OTA, DHCP/Static IP config, inline DualSense SVG favicon, and live Network Status / heap / CPU diagnostics page (`WEB_UI_HTML`)
 * **Web Bluetooth Tuner (Offline PWA):** `web_tuner/` (`index.html`, `sw.js`, `manifest.json`, `icon.svg`) — Deployed directly to `https://caydluther.github.io/FPV-Drone/` via `.github/workflows/pages.yml`
 * **CI/CD:**
   * `.github/workflows/build.yml` — Auto-builds `firmware.bin` with injected `FW_VERSION`, updates `readme.md` footprint bars, and publishes rolling `latest` GitHub Releases (`firmware.bin` + `version.json`)
@@ -26,22 +26,22 @@ Custom ESP32-S3 firmware (`DualSense-TX`) converting a PS5 DualSense controller 
 
 ## 3. Flight & Powertrain Profile
 * **Primary Powertrain:** 3S 3500KV (`3,000 RPM` idle to `30,000 RPM` max loaded; configurable up to `80,000 RPM` for 4S+)
-* **Telemetry:** Auto-detects 3S vs. 4S pack cell count from CRSF `0x08` (`BATTERY_SENSOR`)
+* **Telemetry:** Auto-detects 3S vs. 4S pack cell count from CRSF `0x08` (`BATTERY_SENSOR`) and parses CRSF `0x14` (`LINK_STATISTICS`) for ELRS LQ, RSSI, and SNR
 
 ## 4. Implemented Firmware Features (Preserve on All Edits)
 * **Unified DualSense HID Output State (`0x02`) + Transfer Guard:** All R2 adaptive trigger bytes, Lightbar RGB, Player LEDs, and rumble commands route through `dsHidState` and `sendDualSenseHidReport()` with an `outXferBusy` / `outXferPending` guard so concurrent USB transfers never corrupt `out_xfer->data_buffer` and telemetry feedback never overwrites R2 trigger effects.
 * **DualSense Controller Battery Decoding:** Decodes byte 53 of USB Input Report `0x01` (`dsBattValid`, `dsBattPct`, `dsBattState`: `0`=discharging, `1`=charging, `2`=full) and resets on disconnect.
 * **NimBLE GATT Tuning & Telemetry Architecture:**
-  * Peripheral-only (`CONFIG_BT_NIMBLE_ROLE_CENTRAL=0`, `CONFIG_BT_NIMBLE_ROLE_OBSERVER=0`), advertising as `DualSense-TX` with service UUID `d5e10000-1fb5-459e-8fcc-c5c9c331914b`:
-    * `...0001` (`NOTIFY`, 10 Hz when subscribed): packed `BleTelemetryPkt` (`chUs[8]`, `r2Raw`, `btnMask`, `flags`, `txBattMv`, `dsBattPct`, `dronePackDeciV`, `droneCells`, `tiltDeg`, `activeProfile`, `freeHeapKB`, `minHeapKB`, `loopCpuPct`).
+  * Peripheral-only (`CONFIG_BT_NIMBLE_ROLE_CENTRAL=0`, `CONFIG_BT_NIMBLE_ROLE_OBSERVER=0`), advertising the 128-bit service UUID `d5e10000-1fb5-459e-8fcc-c5c9c331914b` in the primary advertisement packet and `"DualSense-TX"` in the Scan Response packet (restored on every disconnect via `configureAndStartBleAdvertising()`):
+    * `...0001` (`NOTIFY`, 10 Hz when subscribed): packed `BleTelemetryPkt` (`chUs[8]`, `r2Raw`, `btnMask`, `flags`, `txBattMv`, `dsBattPct`, `dronePackDeciV`, `droneCells`, `tiltDeg`, `activeProfile`, `freeHeapKB`, `minHeapKB`, `loopCpuPct`, `uplinkLq`, `uplinkRssi`, `uplinkSnr`).
     * `...0002` (`READ`/`WRITE`): packed `BleProfilePkt` (active profile + R2 trigger extension + `saveFlag`); writes immediately apply adaptive triggers and save NVS if `saveFlag == 1`.
-    * `...0003` (`READ`/`WRITE`): packed `BleSettingsPkt` (binds, `battEnabled`/`battMultPct`, `bleInFlight`, `homeSsid`/`homePass`, `NetConfig` DHCP/Static + cached `ipconfig`, `ghRepo`/`ghToken`, and read-only `FW_VERSION`).
+    * `...0003` (`READ`/`WRITE`): packed `BleSettingsPkt` (binds, `battEnabled`/`battMultPct`, `bleInFlight`, `homeSsid`/`homePass`, `NetConfig` DHCP/Static + cached Network Status, `ghRepo`/`ghToken`, read-only `FW_VERSION`, and `lastNetError[48]`).
     * `...0004` (`WRITE`): control opcodes (`0x01` Save NVS, `0x02 <idx>` Switch Profile, `0x03` Enter Local Wi-Fi OTA, `0x04` Factory Reset, `0x05` Trigger GitHub Pull-OTA, `0x06` Test Wi-Fi / Refresh Cached IP Lease).
   * **Hard Safety & `bleInFlight` Read-Only Mode:** All GATT writes to `...0002`/`...0003`/`...0004` are rejected whenever `isArmed == true`. When `bleInFlight == 0` (default), BLE stops completely on arm and restarts on disarm. When `bleInFlight == 1`, BLE stays active while armed at `-6 dBm` in read-only telemetry mode.
   * **Strict Radio Coexistence:** BLE and Wi-Fi never run simultaneously—entering Local Wi-Fi OTA (via BLE opcode `0x03` or 2s `CREATE + OPTIONS` disarmed) persists `localOtaPending` (`"lota" = 1`) to NVS and performs a clean-heap reboot into `startTuningWifi()` before USB-Host/NimBLE start; exiting Local Wi-Fi OTA reboots cleanly into BLE mode.
 * **Network NVS Config (`NetConfig`, key `"netcfg"`, magic `0xD5E30001`) & Local Wi-Fi OTA Fallback:**
   * Persists DHCP/Static IP settings (`useStaticIp`, `staticIp`, `subnet`, `gateway`, `dns`), cached last-known STA lease (`lastIp`, `lastSubnet`, `lastGateway`, `lastDns`, `lastRssi`, `lastMode`), `bleInFlight`, `otaPending`, `ghRepo`, and optional `ghToken` (never hardcoded; leave blank for public `caydluther/FPV-Drone`), plus persistent `lastNetError[48]` (dedicated NVS key `"neterr"`, exposed via `/api/net` and BLE `...0003` offset `369`).
-  * Entered disarmed via BLE opcode `0x03` or holding `CREATE + OPTIONS` for 2s; serves minimal `< 4 KB` `include/web_ui.h` with `/update`, `/api/net` (live `ipconfig` + heap/CPU + `netErr` diagnostics), `/api/wifi`, and `/api/exit`.
+  * Entered disarmed via BLE opcode `0x03` or holding `CREATE + OPTIONS` for 2s; serves minimal `< 4 KB` `include/web_ui.h` with `/update`, `/api/net` (live Network Status + heap/CPU + `netErr` + `fw` diagnostics), `/api/wifi`, and `/api/exit`.
 * **1-Tap GitHub Releases Pull-OTA & Rollback Protection:**
   * Triggered via BLE opcode `0x05` (`otaPending = 1`, save NVS, `ESP.restart()`). Because `caydluther/FPV-Drone` is public, `ghToken` / PAT can be left blank.
   * On boot before starting USB-Host or NimBLE, clears `otaPending = 0` in NVS immediately (preventing boot loops), connects to Home Wi-Fi (15s timeout, honoring Static/DHCP), fetches `version.json` from the `latest` release via `WiFiClientSecure` + `HTTPClient` (`HTTPC_STRICT_FOLLOW_REDIRECTS` + optional `Authorization: Bearer <ghToken>`), streams `firmware.bin` into `Update` if `sha != FW_VERSION` while blinking `LED_BUILTIN` rapidly, and reboots.

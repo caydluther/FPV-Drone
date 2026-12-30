@@ -41,6 +41,7 @@
 // CRSF Protocol Constants
 #define CRSF_ADDRESS_CRSF_TRANSMITTER  0xEE
 #define CRSF_FRAMETYPE_BATTERY_SENSOR  0x08
+#define CRSF_FRAMETYPE_LINK_STATISTICS 0x14
 #define CRSF_FRAMETYPE_RC_CHANNELS     0x16
 #define CRSF_FRAMETYPE_ATTITUDE        0x1E
 #define CRSF_CHANNEL_MIN 172   // 988us
@@ -186,6 +187,9 @@ struct BleTelemetryPkt {
     uint16_t freeHeapKB;     //  2 B
     uint16_t minHeapKB;      //  2 B
     uint8_t  loopCpuPct;     //  1 B
+    uint8_t  uplinkLq;       //  1 B (byte 33: 0..100 %)
+    int8_t   uplinkRssi;     //  1 B (byte 34: dBm)
+    int8_t   uplinkSnr;      //  1 B (byte 35: dB)
 };
 
 struct BleProfilePkt {
@@ -294,6 +298,10 @@ uint32_t lastBattTelemTime = 0;
 int16_t attPitchRaw = 0; // radians * 10000
 int16_t attRollRaw  = 0; // radians * 10000
 uint32_t lastAttTelemTime = 0;
+uint8_t uplinkLq = 0;    // 0..100 %
+int8_t  uplinkRssi = 0;  // dBm (negated payload[0])
+int8_t  uplinkSnr = 0;   // dB
+uint32_t lastLinkStatsTime = 0;
 
 // DualSense Battery Feedback State (Rate-limited)
 uint8_t lastBattLedZone = 0xFF; // 0=none, 1=green, 2=yellow, 3=red
@@ -708,6 +716,12 @@ void handleCrsfTelemetryFrame(const uint8_t *frame, uint8_t frameLen) {
         } else if (droneCells == 0 && dronePackV >= 6.0f) {
             droneCells = (dronePackV <= 13.2f) ? 3 : 4;
         }
+    } else if (type == CRSF_FRAMETYPE_LINK_STATISTICS && payloadLen >= 10) {
+        int16_t rssiNeg = -(int16_t)payload[0];
+        uplinkRssi = (int8_t)constrain(rssiNeg, -128, 0);
+        uplinkLq   = payload[2];
+        uplinkSnr  = (int8_t)payload[3];
+        lastLinkStatsTime = millis();
     } else if (type == CRSF_FRAMETYPE_ATTITUDE && payloadLen >= 6) {
         attPitchRaw = (int16_t)(((uint16_t)payload[0] << 8) | payload[1]);
         attRollRaw  = (int16_t)(((uint16_t)payload[2] << 8) | payload[3]);
@@ -1202,6 +1216,23 @@ static void packSettingsPkt(BleSettingsPkt &pkt) {
     strncpy(pkt.lastNetError, lastNetError, sizeof(pkt.lastNetError) - 1);
 }
 
+static void configureAndStartBleAdvertising() {
+    NimBLEAdvertising *pAdvertising = NimBLEDevice::getAdvertising();
+    pAdvertising->reset();
+
+    NimBLEAdvertisementData advData;
+    advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
+    advData.addServiceUUID(BLE_SVC_UUID);
+    pAdvertising->setAdvertisementData(advData);
+
+    NimBLEAdvertisementData scanResp;
+    scanResp.setName("DualSense-TX");
+    pAdvertising->setScanResponseData(scanResp);
+    pAdvertising->enableScanResponse(true);
+
+    pAdvertising->start();
+}
+
 class TxBleServerCb : public NimBLEServerCallbacks {
     void onConnect(NimBLEServer *pServer, NimBLEConnInfo &connInfo) override {
         bleConnected = true;
@@ -1212,7 +1243,7 @@ class TxBleServerCb : public NimBLEServerCallbacks {
         bleSubscribed = false;
         markActivity();
         if (bleActive && !wifiActive) {
-            NimBLEDevice::startAdvertising();
+            configureAndStartBleAdvertising();
         }
     }
 };
@@ -1382,11 +1413,7 @@ void startBle() {
 
     pBleServer->start();
 
-    NimBLEAdvertising *pAdv = NimBLEDevice::getAdvertising();
-    pAdv->addServiceUUID(BLE_SVC_UUID);
-    pAdv->setName("DualSense-TX");
-    pAdv->enableScanResponse(true);
-    pAdv->start();
+    configureAndStartBleAdvertising();
 
     bleActive = true;
 }
@@ -1441,6 +1468,15 @@ void sendBleTelemetry(uint32_t nowMs) {
     pkt.freeHeapKB    = freeHeapKB;
     pkt.minHeapKB     = minHeapKB;
     pkt.loopCpuPct    = loopCpuPct;
+
+    if (lastLinkStatsTime == 0 || (nowMs - lastLinkStatsTime > 2000UL)) {
+        uplinkLq = 0;
+        uplinkRssi = 0;
+        uplinkSnr = 0;
+    }
+    pkt.uplinkLq   = uplinkLq;
+    pkt.uplinkRssi = uplinkRssi;
+    pkt.uplinkSnr  = uplinkSnr;
 
     pCharTelem->setValue((const uint8_t *)&pkt, sizeof(pkt));
     pCharTelem->notify();
