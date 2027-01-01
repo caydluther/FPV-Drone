@@ -18,7 +18,12 @@
 #include <esp_ota_ops.h>
 #include <NimBLEDevice.h>
 #include "usb/usb_host.h"
+#include "soc/soc.h"
+#include "soc/rtc_cntl_reg.h"
+#include "soc/usb_wrap_reg.h"
 #include "web_ui.h"
+
+#define ESP32S3_USB_HPRT_REG 0x60080440UL
 
 #ifndef FW_VERSION
 #define FW_VERSION "dev"
@@ -190,6 +195,10 @@ struct BleTelemetryPkt {
     uint8_t  uplinkLq;       //  1 B (byte 33: 0..100 %)
     int8_t   uplinkRssi;     //  1 B (byte 34: dBm)
     int8_t   uplinkSnr;      //  1 B (byte 35: dB)
+    uint32_t usbRtcConf;     //  4 B (bytes 36..39: RTC_CNTL_USB_CONF_REG 0x60008120)
+    uint32_t usbWrapConf;    //  4 B (bytes 40..43: USB_WRAP_OTG_CONF_REG 0x60039000)
+    uint32_t usbHprt;        //  4 B (bytes 44..47: USB_HPRT_REG 0x60080440)
+    uint8_t  usbDiag;        //  1 B (byte 48: usbDiagState 0..3)
 };
 
 struct BleProfilePkt {
@@ -359,8 +368,15 @@ usb_transfer_t *in_xfer = NULL;
 usb_transfer_t *out_xfer = NULL;
 volatile bool outXferBusy = false;
 bool outXferPending = false;
+bool pendingDevClose = false;
 uint8_t ep_in_addr = 0x84;
 uint8_t ep_out_addr = 0x03;
+
+// Live USB-OTG Register Diagnostic Snapshot (sampled every 200 ms)
+uint32_t usbRtcConfReg  = 0;
+uint32_t usbWrapConfReg = 0;
+uint32_t usbHprtReg     = 0;
+uint32_t lastUsbRegSampleTime = 0;
 
 // Forward declarations
 void sendAdaptiveTriggerConfig();
@@ -1479,6 +1495,10 @@ void sendBleTelemetry(uint32_t nowMs) {
     pkt.uplinkLq   = uplinkLq;
     pkt.uplinkRssi = uplinkRssi;
     pkt.uplinkSnr  = uplinkSnr;
+    pkt.usbRtcConf  = usbRtcConfReg;
+    pkt.usbWrapConf = usbWrapConfReg;
+    pkt.usbHprt     = usbHprtReg;
+    pkt.usbDiag     = usbDiagState;
 
     pCharTelem->setValue((const uint8_t *)&pkt, sizeof(pkt));
     pCharTelem->notify();
@@ -1645,15 +1665,46 @@ void usb_out_xfer_cb(usb_transfer_t *transfer) {
     outXferBusy = false;
 }
 
+static void tryReleaseAndCloseUsbDev() {
+    if (!dev_hdl) {
+        pendingDevClose = false;
+        return;
+    }
+    // Halt and flush endpoints so any in-flight transfer finishes before interface release
+    usb_host_endpoint_halt(dev_hdl, ep_in_addr);
+    usb_host_endpoint_flush(dev_hdl, ep_in_addr);
+    usb_host_endpoint_halt(dev_hdl, ep_out_addr);
+    usb_host_endpoint_flush(dev_hdl, ep_out_addr);
+
+    esp_err_t relErr = usb_host_interface_release(client_hdl, dev_hdl, 3);
+    if (relErr != ESP_OK && relErr != ESP_ERR_NOT_FOUND) {
+        pendingDevClose = true;
+        return;
+    }
+    esp_err_t clsErr = usb_host_device_close(client_hdl, dev_hdl);
+    if (clsErr == ESP_OK || clsErr == ESP_ERR_NOT_FOUND) {
+        dev_hdl = NULL;
+        pendingDevClose = false;
+    } else {
+        pendingDevClose = true;
+    }
+}
+
 void client_event_cb(const usb_host_client_event_msg_t *event_msg, void *arg) {
     if (event_msg->event == USB_HOST_CLIENT_EVENT_NEW_DEV) {
         usbDiagState = 2;
-        if (usb_host_device_open(client_hdl, event_msg->new_dev.address, &dev_hdl) == ESP_OK) {
-            const usb_device_desc_t *dev_desc;
-            usb_host_get_device_descriptor(dev_hdl, &dev_desc);
-            if (dev_desc->idVendor == SONY_VID &&
-               (dev_desc->idProduct == DUALSENSE_PID || dev_desc->idProduct == DUALSENSE_EDGE_PID)) {
-                if (usb_host_interface_claim(client_hdl, dev_hdl, 3, 0) == ESP_OK) {
+        if (dev_hdl) tryReleaseAndCloseUsbDev();
+        usb_device_handle_t new_hdl = NULL;
+        if (usb_host_device_open(client_hdl, event_msg->new_dev.address, &new_hdl) == ESP_OK && new_hdl) {
+            const usb_device_desc_t *dev_desc = NULL;
+            bool claimed = false;
+            if (usb_host_get_device_descriptor(new_hdl, &dev_desc) == ESP_OK && dev_desc &&
+                dev_desc->idVendor == SONY_VID &&
+                (dev_desc->idProduct == DUALSENSE_PID || dev_desc->idProduct == DUALSENSE_EDGE_PID)) {
+                if (usb_host_interface_claim(client_hdl, new_hdl, 3, 0) == ESP_OK) {
+                    claimed = true;
+                    dev_hdl = new_hdl;
+                    pendingDevClose = false;
                     usbDiagState = 3;
                     controllerConnected = true;
                     everConnected = true;
@@ -1668,6 +1719,9 @@ void client_event_cb(const usb_host_client_event_msg_t *event_msg, void *arg) {
                     in_xfer->num_bytes = 64;
                     usb_host_transfer_submit(in_xfer);
                 }
+            }
+            if (!claimed) {
+                usb_host_device_close(client_hdl, new_hdl);
             }
         }
     } else if (event_msg->event == USB_HOST_CLIENT_EVENT_DEV_GONE) {
@@ -1686,11 +1740,7 @@ void client_event_cb(const usb_host_client_event_msg_t *event_msg, void *arg) {
         dsHidState.rumbleLeft = 0;
         dsHidState.rumbleRight = 0;
         usbDiagState = 1;
-        if (dev_hdl) {
-            usb_host_interface_release(client_hdl, dev_hdl, 3);
-            usb_host_device_close(client_hdl, dev_hdl);
-            dev_hdl = NULL;
-        }
+        tryReleaseAndCloseUsbDev();
     }
 }
 
@@ -1810,9 +1860,12 @@ void loop() {
     uint32_t event_flags;
     usb_host_lib_handle_events(0, &event_flags);
     usb_host_client_handle_events(client_hdl, 0);
+    if (pendingDevClose && !controllerConnected) {
+        tryReleaseAndCloseUsbDev();
+    }
     pollCrsfTelemetry();
 
-    // 1b. Periodic Dongle Battery ADC Sampling (4Hz EMA update) & Heap Diagnostics (2Hz)
+    // 1b. Periodic Dongle Battery ADC Sampling (4Hz EMA), Heap Diagnostics (2Hz), & USB-OTG Regs (5Hz)
     uint32_t nowMs = millis();
     if (cfg.battEnabled && (nowMs - lastBattSampleTime >= 250UL)) {
         lastBattSampleTime = nowMs;
@@ -1822,6 +1875,12 @@ void loop() {
         lastDiagSampleTime = nowMs;
         freeHeapKB = (uint16_t)(ESP.getFreeHeap() / 1024U);
         minHeapKB  = (uint16_t)(ESP.getMinFreeHeap() / 1024U);
+    }
+    if (nowMs - lastUsbRegSampleTime >= 200UL) {
+        lastUsbRegSampleTime = nowMs;
+        usbRtcConfReg  = REG_READ(RTC_CNTL_USB_CONF_REG);
+        usbWrapConfReg = REG_READ(USB_WRAP_OTG_CONF_REG);
+        usbHprtReg     = (usbDiagState >= 1) ? REG_READ(ESP32S3_USB_HPRT_REG) : 0;
     }
 
     // 2. Handle Deferred BLE / NVS / Local Wi-Fi OTA / Reboot Actions

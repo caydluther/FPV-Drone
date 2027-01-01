@@ -441,7 +441,8 @@ let live={
   ch:[1500,1500,988,1500,988,988,988,988],r2:0,mask:0,
   conn:0,armed:0,bEn:0,dsV:0,dsChg:0,bleInf:0,
   txBattV:0,dsPct:0,droneV:0,droneCells:0,tiltDeg:255,activeProfile:0,
-  freeHeapKB:0,minHeapKB:0,cpuPct:0,lq:0,rssi:0,snr:0
+  freeHeapKB:0,minHeapKB:0,cpuPct:0,lq:0,rssi:0,snr:0,
+  usbRegsValid:false,usbRtcConf:0,usbWrapConf:0,usbHprt:0,usbDiag:255
 };
 
 let prof={
@@ -519,6 +520,16 @@ function parseTelemetry(dv){
     live.rssi=dv.getInt8(34);
     live.snr=dv.getInt8(35);
   }else{live.lq=0;live.rssi=0;live.snr=0;}
+  if(dv.byteLength>=48){
+    live.usbRegsValid=true;
+    live.usbRtcConf=dv.getUint32(36,true);
+    live.usbWrapConf=dv.getUint32(40,true);
+    live.usbHprt=dv.getUint32(44,true);
+    live.usbDiag=dv.byteLength>=49?dv.getUint8(48):255;
+  }else{
+    live.usbRegsValid=false;
+    live.usbRtcConf=0;live.usbWrapConf=0;live.usbHprt=0;live.usbDiag=255;
+  }
   renderLiveTelemetry();
 }
 
@@ -788,6 +799,18 @@ function renderDiagBox(){
   if(fwr)fwr.textContent='v'+ver;
   const mode=MODE_NAMES[setCfg.lastMode]||'None';
   const mac=bleDev&&bleDev.id?bleDev.id:'Web BLE (hidden by browser)';
+  let usbDbg='USB Debug  : -- (older firmware)';
+  if(live.usbRegsValid){
+    const hex32=v=>'0x'+(v>>>0).toString(16).toUpperCase().padStart(8,'0');
+    const phyOtg=((((live.usbRtcConf>>>19)&3)===3)&&(((live.usbWrapConf>>>2)&1)===0)&&(((live.usbWrapConf>>>18)&1)===1))?1:0;
+    const portPwr=(live.usbHprt>>>12)&1;
+    const devConn=live.usbHprt&1;
+    const dp=(live.usbHprt>>>10)&1;
+    const dm=(live.usbHprt>>>11)&1;
+    const st=live.usbDiag<=3?live.usbDiag:'?';
+    usbDbg=`USB Debug  : state=${st} phyOtg=${phyOtg} pwr=${portPwr} conn=${devConn} D+=${dp} D-=${dm}\n`+
+           `             RTC=${hex32(live.usbRtcConf)} WRAP=${hex32(live.usbWrapConf)} HPRT=${hex32(live.usbHprt)}`;
+  }
   box.textContent=[
     `BLE Device : ${bleDev.name||'DualSense-TX'} (${mac})`,
     `BLE Flight : ${setCfg.bleInFlight?'Enabled (-6 dBm Read-Only)':'Off when Armed'}`,
@@ -798,7 +821,9 @@ function renderDiagBox(){
     `Gateway    : ${setCfg.lastGateway}`,
     `DNS Server : ${setCfg.lastDns}`,
     `Last RSSI  : ${setCfg.lastRssi?setCfg.lastRssi+' dBm':'--'}`,
-    `Last Net / OTA Status : ${setCfg.lastNetError||'None'}`
+    `Last Net / OTA Status : ${setCfg.lastNetError||'None'}`,
+    `--------------------------------------------`,
+    usbDbg
   ].join('\n');
 }
 
