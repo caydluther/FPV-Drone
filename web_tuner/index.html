@@ -416,6 +416,7 @@ const CHAR_TELEM_UUID = 'd5e10001-1fb5-459e-8fcc-c5c9c331914b';
 const CHAR_PROF_UUID  = 'd5e10002-1fb5-459e-8fcc-c5c9c331914b';
 const CHAR_SET_UUID   = 'd5e10003-1fb5-459e-8fcc-c5c9c331914b';
 const CHAR_CTRL_UUID  = 'd5e10004-1fb5-459e-8fcc-c5c9c331914b';
+const CHAR_USBLOG_UUID= 'd5e10005-1fb5-459e-8fcc-c5c9c331914b';
 
 const BTNS=['UP','RIGHT','DOWN','LEFT','SQUARE','CROSS','CIRCLE','TRIANGLE','L1','R1','CREATE','OPTIONS','L3','R3','PS','TOUCHPAD'];
 const ACTIONS=[
@@ -434,15 +435,16 @@ const PRESET_BINDS=[
 const BATT_LUT=[[4.20,100],[4.10,90],[4.00,80],[3.92,70],[3.85,60],[3.80,50],[3.75,40],[3.70,30],[3.65,20],[3.55,10],[3.40,5],[3.25,0]];
 const MODE_NAMES=['None / Cached','STA (DHCP)','STA (Static)','Temp AP'];
 
-let bleDev=null, bleServer=null, chTelem=null, chProf=null, chSet=null, chCtrl=null;
-let recKey=null, recPeak=0, trigDrag=null;
+let bleDev=null, bleServer=null, chTelem=null, chProf=null, chSet=null, chCtrl=null, chUsbLog=null;
+let recKey=null, recPeak=0, trigDrag=null, usbLogReading=false;
 
 let live={
   ch:[1500,1500,988,1500,988,988,988,988],r2:0,mask:0,
   conn:0,armed:0,bEn:0,dsV:0,dsChg:0,bleInf:0,
   txBattV:0,dsPct:0,droneV:0,droneCells:0,tiltDeg:255,activeProfile:0,
   freeHeapKB:0,minHeapKB:0,cpuPct:0,lq:0,rssi:0,snr:0,
-  usbRegsValid:false,usbRtcConf:0,usbWrapConf:0,usbHprt:0,usbDiag:255
+  usbRegsValid:false,usbRtcConf:0,usbWrapConf:0,usbHprt:0,usbDiag:255,
+  usbInfoValid:false,usbNumDevices:0,usbNumClients:0,usbLogSeq:0,usbLogFetchedSeq:-1,usbLogText:''
 };
 
 let prof={
@@ -526,9 +528,19 @@ function parseTelemetry(dv){
     live.usbWrapConf=dv.getUint32(40,true);
     live.usbHprt=dv.getUint32(44,true);
     live.usbDiag=dv.byteLength>=49?dv.getUint8(48):255;
+    if(dv.byteLength>=53){
+      live.usbInfoValid=true;
+      live.usbNumDevices=dv.getUint8(49);
+      live.usbNumClients=dv.getUint8(50);
+      live.usbLogSeq=dv.getUint16(51,true);
+      if(chUsbLog&&!usbLogReading&&live.usbLogSeq!==live.usbLogFetchedSeq){
+        fetchUsbLog();
+      }
+    }else{live.usbInfoValid=false;live.usbNumDevices=0;live.usbNumClients=0;}
   }else{
-    live.usbRegsValid=false;
+    live.usbRegsValid=false;live.usbInfoValid=false;
     live.usbRtcConf=0;live.usbWrapConf=0;live.usbHprt=0;live.usbDiag=255;
+    live.usbNumDevices=0;live.usbNumClients=0;
   }
   renderLiveTelemetry();
 }
@@ -636,12 +648,15 @@ async function toggleBle(){
     chProf=await svc.getCharacteristic(CHAR_PROF_UUID);
     chSet=await svc.getCharacteristic(CHAR_SET_UUID);
     chCtrl=await svc.getCharacteristic(CHAR_CTRL_UUID);
+    try{chUsbLog=await svc.getCharacteristic(CHAR_USBLOG_UUID);}catch(_){chUsbLog=null;}
+    live.usbLogFetchedSeq=-1;live.usbLogText='';
 
     await chTelem.startNotifications();
     chTelem.addEventListener('characteristicvaluechanged',e=>parseTelemetry(e.target.value));
 
     parseProfilePkt(await chProf.readValue());
     parseSettingsPkt(await chSet.readValue());
+    if(chUsbLog)fetchUsbLog();
 
     document.getElementById('stBle').textContent='BLE Connected';
     document.getElementById('stBle').className='pill ok';
@@ -656,9 +671,24 @@ async function toggleBle(){
   }
 }
 
+async function fetchUsbLog(){
+  if(!chUsbLog||!isBleConnected()||usbLogReading)return;
+  usbLogReading=true;
+  const seq=live.usbLogSeq;
+  try{
+    const dv=await chUsbLog.readValue();
+    live.usbLogText=new TextDecoder().decode(new Uint8Array(dv.buffer,dv.byteOffset,dv.byteLength)).trim();
+    live.usbLogFetchedSeq=seq;
+    renderDiagBox();
+  }catch(_){}
+  finally{usbLogReading=false;}
+}
+
 function onBleDisconnected(){
-  chTelem=chProf=chSet=chCtrl=null;
+  chTelem=chProf=chSet=chCtrl=chUsbLog=null;
+  usbLogReading=false;
   live.conn=0;live.armed=0;live.lq=0;live.rssi=0;live.snr=0;
+  live.usbLogFetchedSeq=-1;live.usbLogText='';
   document.getElementById('stBle').textContent='BLE Disconnected';
   document.getElementById('stBle').className='pill bad';
   document.getElementById('btnBle').textContent='Connect BLE';
@@ -808,8 +838,12 @@ function renderDiagBox(){
     const dp=(live.usbHprt>>>10)&1;
     const dm=(live.usbHprt>>>11)&1;
     const st=live.usbDiag<=3?live.usbDiag:'?';
-    usbDbg=`USB Debug  : state=${st} phyOtg=${phyOtg} pwr=${portPwr} conn=${devConn} D+=${dp} D-=${dm}\n`+
+    const infoStr=live.usbInfoValid?` devs=${live.usbNumDevices} clients=${live.usbNumClients}`:'';
+    usbDbg=`USB Debug  : state=${st} phyOtg=${phyOtg} pwr=${portPwr} conn=${devConn} D+=${dp} D-=${dm}${infoStr}\n`+
            `             RTC=${hex32(live.usbRtcConf)} WRAP=${hex32(live.usbWrapConf)} HPRT=${hex32(live.usbHprt)}`;
+    if(chUsbLog){
+      usbDbg+=`\nUSB Log    :\n${live.usbLogText||'(no USB log lines yet)'}`;
+    }
   }
   box.textContent=[
     `BLE Device : ${bleDev.name||'DualSense-TX'} (${mac})`,

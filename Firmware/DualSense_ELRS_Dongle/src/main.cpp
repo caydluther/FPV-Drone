@@ -16,6 +16,8 @@
 #include <Preferences.h>
 #include <esp_sleep.h>
 #include <esp_ota_ops.h>
+#include <esp_log.h>
+#include <stdarg.h>
 #include <NimBLEDevice.h>
 #include "usb/usb_host.h"
 #include "soc/soc.h"
@@ -59,6 +61,7 @@
 #define BLE_CHAR_PROF_UUID  "d5e10002-1fb5-459e-8fcc-c5c9c331914b"
 #define BLE_CHAR_SET_UUID   "d5e10003-1fb5-459e-8fcc-c5c9c331914b"
 #define BLE_CHAR_CTRL_UUID  "d5e10004-1fb5-459e-8fcc-c5c9c331914b"
+#define BLE_CHAR_USBLOG_UUID "d5e10005-1fb5-459e-8fcc-c5c9c331914b"
 
 // Button Bitmask Definitions (uint16_t)
 #define BTN_UP       (1U << 0)
@@ -199,6 +202,9 @@ struct BleTelemetryPkt {
     uint32_t usbWrapConf;    //  4 B (bytes 40..43: USB_WRAP_OTG_CONF_REG 0x60039000)
     uint32_t usbHprt;        //  4 B (bytes 44..47: USB_HPRT_REG 0x60080440)
     uint8_t  usbDiag;        //  1 B (byte 48: usbDiagState 0..3)
+    uint8_t  usbNumDevices;  //  1 B (byte 49: usb_host_lib_info num_devices)
+    uint8_t  usbNumClients;  //  1 B (byte 50: usb_host_lib_info num_clients)
+    uint16_t usbLogSeq;      //  2 B (bytes 51..52: increments on captured USB log)
 };
 
 struct BleProfilePkt {
@@ -338,7 +344,8 @@ NimBLEServer *pBleServer = nullptr;
 NimBLECharacteristic *pCharTelem = nullptr;
 NimBLECharacteristic *pCharProf  = nullptr;
 NimBLECharacteristic *pCharSet   = nullptr;
-NimBLECharacteristic *pCharCtrl  = nullptr;
+NimBLECharacteristic *pCharCtrl   = nullptr;
+NimBLECharacteristic *pCharUsbLog = nullptr;
 
 static inline void markActivity() {
     lastActivityTime = millis();
@@ -372,11 +379,72 @@ bool pendingDevClose = false;
 uint8_t ep_in_addr = 0x84;
 uint8_t ep_out_addr = 0x03;
 
-// Live USB-OTG Register Diagnostic Snapshot (sampled every 200 ms)
+// Live USB-OTG Register & Host Library Diagnostic Snapshot (sampled every 200 ms)
 uint32_t usbRtcConfReg  = 0;
 uint32_t usbWrapConfReg = 0;
 uint32_t usbHprtReg     = 0;
+uint8_t  usbNumDevices  = 0;
+uint8_t  usbNumClients  = 0;
 uint32_t lastUsbRegSampleTime = 0;
+
+// Lightweight Ring Buffer for USB Host Library Log Capture (USBH/HUB/ENUM/HCD)
+#define USB_LOG_RING_SIZE 384
+static char usbLogRing[USB_LOG_RING_SIZE];
+static size_t usbLogHead = 0;
+static size_t usbLogLen  = 0;
+static uint16_t usbLogSeq = 0;
+static portMUX_TYPE usbLogMux = portMUX_INITIALIZER_UNLOCKED;
+static vprintf_like_t origLogVprintf = NULL;
+
+static void usbLogAppendStr(const char *s) {
+    if (!s || !*s) return;
+    portENTER_CRITICAL(&usbLogMux);
+    for (const char *p = s; *p; p++) {
+        if (*p == '\033' && p[1] == '[') {
+            p += 2;
+            while (*p && *p != 'm') p++;
+            if (!*p) break;
+            continue;
+        }
+        if (*p == '\r') continue;
+        usbLogRing[usbLogHead] = *p;
+        usbLogHead = (usbLogHead + 1) % USB_LOG_RING_SIZE;
+        if (usbLogLen < USB_LOG_RING_SIZE) usbLogLen++;
+    }
+    usbLogSeq++;
+    portEXIT_CRITICAL(&usbLogMux);
+}
+
+static size_t usbLogCopyOut(char *dst, size_t maxLen) {
+    if (!dst || maxLen == 0) return 0;
+    portENTER_CRITICAL(&usbLogMux);
+    size_t n = (usbLogLen < maxLen - 1) ? usbLogLen : (maxLen - 1);
+    size_t start = (usbLogHead + USB_LOG_RING_SIZE - n) % USB_LOG_RING_SIZE;
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = usbLogRing[(start + i) % USB_LOG_RING_SIZE];
+    }
+    dst[n] = '\0';
+    portEXIT_CRITICAL(&usbLogMux);
+    return n;
+}
+
+static int usbLogVprintfHook(const char *fmt, va_list args) {
+    if (!xPortInIsrContext()) {
+        char line[160];
+        va_list copy;
+        va_copy(copy, args);
+        int n = vsnprintf(line, sizeof(line), fmt, copy);
+        va_end(copy);
+        if (n > 0) {
+            if (strstr(line, "USBH") || strstr(line, "HUB") ||
+                strstr(line, "ENUM") || strstr(line, "HCD") ||
+                strstr(line, "USB_")) {
+                usbLogAppendStr(line);
+            }
+        }
+    }
+    return origLogVprintf ? origLogVprintf(fmt, args) : 0;
+}
 
 // Forward declarations
 void sendAdaptiveTriggerConfig();
@@ -1399,11 +1467,20 @@ class TxControlCb : public NimBLECharacteristicCallbacks {
     }
 };
 
+class TxUsbLogCb : public NimBLECharacteristicCallbacks {
+    void onRead(NimBLECharacteristic *pChar, NimBLEConnInfo &connInfo) override {
+        char buf[USB_LOG_RING_SIZE + 1];
+        size_t n = usbLogCopyOut(buf, sizeof(buf));
+        pChar->setValue((const uint8_t *)buf, n);
+    }
+};
+
 static TxBleServerCb bleServerCb;
 static TxTelemCb     bleTelemCb;
 static TxProfileCb   bleProfileCb;
 static TxSettingsCb  bleSettingsCb;
 static TxControlCb   bleControlCb;
+static TxUsbLogCb    bleUsbLogCb;
 
 void startBle() {
     if (bleActive || wifiActive) return;
@@ -1429,6 +1506,9 @@ void startBle() {
     pCharCtrl = pSvc->createCharacteristic(BLE_CHAR_CTRL_UUID, NIMBLE_PROPERTY::WRITE);
     pCharCtrl->setCallbacks(&bleControlCb);
 
+    pCharUsbLog = pSvc->createCharacteristic(BLE_CHAR_USBLOG_UUID, NIMBLE_PROPERTY::READ);
+    pCharUsbLog->setCallbacks(&bleUsbLogCb);
+
     pBleServer->start();
 
     configureAndStartBleAdvertising();
@@ -1445,7 +1525,8 @@ void stopBle() {
     pCharTelem = nullptr;
     pCharProf  = nullptr;
     pCharSet   = nullptr;
-    pCharCtrl  = nullptr;
+    pCharCtrl   = nullptr;
+    pCharUsbLog = nullptr;
     NimBLEDevice::deinit(true);
 }
 
@@ -1492,13 +1573,16 @@ void sendBleTelemetry(uint32_t nowMs) {
         uplinkRssi = 0;
         uplinkSnr = 0;
     }
-    pkt.uplinkLq   = uplinkLq;
-    pkt.uplinkRssi = uplinkRssi;
-    pkt.uplinkSnr  = uplinkSnr;
-    pkt.usbRtcConf  = usbRtcConfReg;
-    pkt.usbWrapConf = usbWrapConfReg;
-    pkt.usbHprt     = usbHprtReg;
-    pkt.usbDiag     = usbDiagState;
+    pkt.uplinkLq      = uplinkLq;
+    pkt.uplinkRssi    = uplinkRssi;
+    pkt.uplinkSnr     = uplinkSnr;
+    pkt.usbRtcConf    = usbRtcConfReg;
+    pkt.usbWrapConf   = usbWrapConfReg;
+    pkt.usbHprt       = usbHprtReg;
+    pkt.usbDiag       = usbDiagState;
+    pkt.usbNumDevices = usbNumDevices;
+    pkt.usbNumClients = usbNumClients;
+    pkt.usbLogSeq     = usbLogSeq;
 
     pCharTelem->setValue((const uint8_t *)&pkt, sizeof(pkt));
     pCharTelem->notify();
@@ -1812,18 +1896,34 @@ void setup() {
 
     crsfSerial.begin(CRSF_BAUD, SERIAL_8N1, CRSF_RX_PIN, CRSF_TX_PIN);
 
+    // Enable verbose USB Host logging and capture recent USB lines into ring buffer
+    origLogVprintf = esp_log_set_vprintf(usbLogVprintfHook);
+    esp_log_level_set("USBH",     ESP_LOG_VERBOSE);
+    esp_log_level_set("HUB",      ESP_LOG_VERBOSE);
+    esp_log_level_set("ENUM",     ESP_LOG_VERBOSE);
+    esp_log_level_set("HCD",      ESP_LOG_VERBOSE);
+    esp_log_level_set("USB_HOST", ESP_LOG_VERBOSE);
+    esp_log_level_set("USB_PHY",  ESP_LOG_VERBOSE);
+    esp_log_level_set("EXT_HUB",  ESP_LOG_VERBOSE);
+    esp_log_level_set("EXT_PORT", ESP_LOG_VERBOSE);
+
     const usb_host_config_t host_config = {
         .skip_phy_setup = false,
         .intr_flags = ESP_INTR_FLAG_LEVEL1,
     };
-    if (usb_host_install(&host_config) == ESP_OK) usbDiagState = 1;
+    esp_err_t instErr = usb_host_install(&host_config);
+    if (instErr == ESP_OK) usbDiagState = 1;
 
     const usb_host_client_config_t client_config = {
         .is_synchronous = false,
         .max_num_event_msg = 5,
         .async = { .client_event_callback = client_event_cb, .callback_arg = NULL }
     };
-    usb_host_client_register(&client_config, &client_hdl);
+    esp_err_t regErr = usb_host_client_register(&client_config, &client_hdl);
+
+    char initLine[64];
+    snprintf(initLine, sizeof(initLine), "USB_INIT: inst=0x%x reg=0x%x\n", (unsigned)instErr, (unsigned)regErr);
+    usbLogAppendStr(initLine);
 
     usb_host_transfer_alloc(64, 0, &in_xfer);
     in_xfer->callback = usb_in_xfer_cb;
@@ -1881,6 +1981,13 @@ void loop() {
         usbRtcConfReg  = REG_READ(RTC_CNTL_USB_CONF_REG);
         usbWrapConfReg = REG_READ(USB_WRAP_OTG_CONF_REG);
         usbHprtReg     = (usbDiagState >= 1) ? REG_READ(ESP32S3_USB_HPRT_REG) : 0;
+        if (usbDiagState >= 1) {
+            usb_host_lib_info_t info;
+            if (usb_host_lib_info(&info) == ESP_OK) {
+                usbNumDevices = (uint8_t)constrain(info.num_devices, 0, 255);
+                usbNumClients = (uint8_t)constrain(info.num_clients, 0, 255);
+            }
+        }
     }
 
     // 2. Handle Deferred BLE / NVS / Local Wi-Fi OTA / Reboot Actions
